@@ -1,0 +1,21 @@
+# Local browser state and credentials
+edge_profile/
+
+# Customer inputs and run state
+input/*
+!input/.keep
+jobs/*
+!jobs/.keep
+
+# Generated artifacts
+output/*
+!output/generated/
+output/generated/*
+!output/generated/.keep
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Codex/Playwright temporary output
+.playwright-mcp/

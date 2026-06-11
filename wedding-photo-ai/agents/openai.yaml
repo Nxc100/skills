@@ -1,0 +1,4 @@
+interface:
+  display_name: "Wedding Photo AI"
+  short_description: "Composite wedding portraits into curated real scenes"
+  default_prompt: "Use $wedding-photo-ai to process the attached wedding portrait with the natural tone, QC every round, and immediately deliver the first fully passing native-resolution result."
