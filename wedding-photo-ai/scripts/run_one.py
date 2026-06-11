@@ -1,311 +1,264 @@
-"""Drive the logged-in ChatGPT website to generate and download one image.
+"""走 ChatGPT 网页 image2 出一张图（A 生成婚纱 / B 精修换背景 通用）：
+   (可选开新对话/跳指定对话) → (可选上传图) → 填提示词 → (可选)发送 → 等出图 → 下载。
 
-Examples:
-  python run_one.py "person.jpg,plate.jpg" prompt.md out.png --new --send
-  python run_one.py none fix.md out.png --send
+通道：Playwright + CDP 挂接已登录的独立配置 Edge。
+  - 第一个参数填图片路径 = 上传该图（B 传客户原片；A 母版/每张传真人照当脸锚；逗号分隔可多图）。
+  - 第一个参数填 none / - = 不上传，只填词发送（A 系列扩展、同对话续接用）。
+  - 不带 --send = 只上传+填词+截图，便于先确认机制再消耗一次出图。
 
-Without --send, the script uploads/fills the composer, writes a debug screenshot,
-and stops before submission.
+会话规则（最高优先）：
+  默认 = 留在当前已打开的 chatgpt 对话里继续（自动选最近活跃页面）。
+  --new = 导航 chatgpt.com/ 根开新对话（新系列/新人物第一张用）。
+  --url <对话URL> = 跳到指定的已有对话里跑。
+  ⚠️ 未经用户当次明确发话，不许自动跑图、不许自动重做。
 """
+
 from __future__ import annotations
 
-import argparse
 import base64
-import json
 import sys
 import time
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
 
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import sync_playwright
 
+# Windows 控制台默认 GBK，打印中文/emoji 会崩；强制 utf-8。
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except Exception:
     pass
 
 CDP = "http://127.0.0.1:9222"
-CHATGPT = "https://chatgpt.com/"
+NEW_CHAT_URL = "https://chatgpt.com/"
 ROOT = Path(__file__).resolve().parent.parent
 DEBUG_DIR = ROOT / "output" / "_debug"
 GEN_DIR = ROOT / "output" / "generated"
 DEBUG_DIR.mkdir(parents=True, exist_ok=True)
 GEN_DIR.mkdir(parents=True, exist_ok=True)
 
-NO_IMAGE = {"none", "-", "--", "noimg"}
-IMAGE_INPUT = "input[type='file'][accept*='image']"
+IMG_ACCEPT = "input[type='file'][accept*='image']"
+NO_IMG = {"none", "-", "--", "noimg"}
+
+UPLOAD_EXTS = (".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".heic")
 
 
-def is_generated_url(src: str | None) -> bool:
-    if not src or src.startswith("data:") or "estuary" not in src:
-        return False
-    parsed = urlparse(src)
-    params = parse_qs(parsed.query)
-    if params.get("p") == ["fsns"]:
-        return True
-    return "backend-api/estuary/content" in src and "fn" not in params
+def _is_upload_alt(alt: str) -> bool:
+    """上传图 alt 是文件名（如 ref.jpg）；生成图 alt 以「已生成图片」开头。"""
+    a = (alt or "").strip().lower()
+    return a.endswith(UPLOAD_EXTS)
 
 
-def generated_sources(page: Page) -> list[str]:
-    values = page.locator("main img").evaluate_all(
-        """imgs => imgs.map(img => ({src: img.src || '', alt: img.alt || ''}))"""
-    )
-    sources: list[str] = []
-    seen: set[str] = set()
-    for item in values:
-        src = item.get("src", "")
-        alt = item.get("alt", "")
-        if not is_generated_url(src):
+def latest_result_src(page):
+    """返回页面里最后一张**真正的生成图** src。
+    只认 alt 以「已生成图片」开头的（上传的附件 alt 是空串或文件名，会被排除）。"""
+    loc = page.locator("main img[alt]")
+    n = loc.count()
+    for i in range(n - 1, -1, -1):
+        s = loc.nth(i).get_attribute("src")
+        alt = loc.nth(i).get_attribute("alt") or ""
+        if not s or s.startswith("data:") or "backend-api/estuary/content" not in s:
             continue
-        # p=fsns is authoritative. The alt check is only a fallback for older URLs.
-        if "p=fsns" not in src and not (
-            alt.startswith("已生成图片") or alt.lower().startswith("generated image")
-        ):
-            continue
-        if src not in seen:
-            seen.add(src)
-            sources.append(src)
-    return sources
-
-
-def latest_generated_source(page: Page) -> str | None:
-    sources = generated_sources(page)
-    return sources[-1] if sources else None
-
-
-def stable_baseline(page: Page, tries: int = 10, interval_ms: int = 1200) -> str | None:
-    previous: str | None | object = object()
-    same = 0
-    current = None
-    for _ in range(tries):
-        current = latest_generated_source(page)
-        if current == previous:
-            same += 1
-            if same >= 2:
-                return current
-        else:
-            same = 0
-        previous = current
-        page.wait_for_timeout(interval_ms)
-    return current
-
-
-def screenshot(page: Page, name: str) -> Path | None:
-    path = DEBUG_DIR / name
-    try:
-        page.screenshot(path=str(path), timeout=10000)
-        return path
-    except Exception as exc:
-        print(f"WARN screenshot failed: {str(exc)[:100]}")
-        return None
-
-
-def resolve_output(value: str) -> Path:
-    path = Path(value).expanduser()
-    if path.is_absolute():
-        return path
-    return GEN_DIR / path
-
-
-def find_send_button(page: Page):
-    selectors = [
-        "button[data-testid='send-button']",
-        "#composer-submit-button",
-        "button[aria-label='Send prompt']",
-        "button[aria-label*='Send']",
-        "button[aria-label*='发送']",
-    ]
-    for selector in selectors:
-        button = page.locator(selector).first
-        try:
-            if button.count() and button.is_visible() and button.is_enabled():
-                return button
-        except Exception:
-            continue
+        if alt.startswith("已生成图片"):
+            return s
     return None
 
 
+def stable_baseline(page, tries=12, interval=1500):
+    """截 baseline 前等已有图片加载稳定，避免跳转对话后旧图没加载完
+    就截成 None/旧值，导致轮询时把页面上已有的上一张图误当新结果抓。
+    连续 3 次读到同一 src（含 None）视为稳定，返回该值。"""
+    prev = object()
+    same = 0
+    last = None
+    for _ in range(tries):
+        cur = latest_result_src(page)
+        last = cur
+        if cur == prev:
+            same += 1
+            if same >= 2:  # 连续 3 次相同
+                return cur
+        else:
+            same = 0
+        prev = cur
+        page.wait_for_timeout(interval)
+    return last
+
+
+def safe_shot(page, name):
+    try:
+        page.screenshot(path=str(DEBUG_DIR / name), timeout=8000)
+        print("SHOT", name)
+    except Exception as e:
+        print("（截图跳过：", str(e)[:60], "）")
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("images", help="Comma-separated image paths, or none")
-    parser.add_argument("prompt", type=Path)
-    parser.add_argument("output")
-    parser.add_argument("--send", action="store_true")
-    parser.add_argument("--new", action="store_true")
-    parser.add_argument("--url")
-    parser.add_argument("--timeout", type=int, default=420)
-    parser.add_argument("--json", action="store_true")
-    args = parser.parse_args()
+    do_send = "--send" in sys.argv
+    use_new = "--new" in sys.argv
+    target_url = None
+    if "--url" in sys.argv:
+        i = sys.argv.index("--url")
+        if i + 1 < len(sys.argv):
+            target_url = sys.argv[i + 1]
+    args = [a for a in sys.argv[1:] if not a.startswith("--") and a != target_url]
+    img_arg = args[0]
+    prompt = Path(args[1]).read_text(encoding="utf-8").strip()
+    out_name = args[2] if len(args) > 2 else "out.png"
+    do_upload = img_arg.strip().lower() not in NO_IMG
+    # 支持一次传多张参考图：逗号分隔（如 "a.png,b.png"）
+    img_files = [s.strip() for s in img_arg.split(",") if s.strip()] if do_upload else []
 
-    prompt_path = args.prompt.expanduser().resolve()
-    if not prompt_path.is_file():
-        print(f"ERROR: prompt file not found: {prompt_path}", file=sys.stderr)
-        return 2
-    prompt = prompt_path.read_text(encoding="utf-8").strip()
-    output = resolve_output(args.output).resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as p:
+        browser = p.chromium.connect_over_cdp(CDP, timeout=15000)
+        ctx = browser.contexts[0]
+        cg = [pg for pg in ctx.pages if "chatgpt.com" in (pg.url or "")]
+        page = cg[-1] if cg else (ctx.pages[0] if ctx.pages else ctx.new_page())
 
-    upload = args.images.strip().lower() not in NO_IMAGE
-    image_paths: list[str] = []
-    if upload:
-        for raw in args.images.split(","):
-            path = Path(raw.strip()).expanduser().resolve()
-            if not path.is_file():
-                print(f"ERROR: upload image not found: {path}", file=sys.stderr)
-                return 2
-            image_paths.append(str(path))
-
-    with sync_playwright() as playwright:
-        try:
-            browser = playwright.chromium.connect_over_cdp(CDP, timeout=15000)
-        except Exception as exc:
-            print(f"ERROR: cannot connect to Edge CDP at {CDP}: {exc}", file=sys.stderr)
-            return 3
-
-        if not browser.contexts:
-            print("ERROR: Edge has no browser context", file=sys.stderr)
-            return 3
-        context = browser.contexts[0]
-        chat_pages = [page for page in context.pages if "chatgpt.com" in (page.url or "")]
-        page = chat_pages[-1] if chat_pages else context.new_page()
-
-        target = args.url or (CHATGPT if args.new else None)
-        if target:
-            page.goto(target, wait_until="domcontentloaded", timeout=60000)
+        if target_url:
+            print("跳到指定对话 → " + target_url)
+            page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(5000)
+        elif use_new:
+            print("开新系列对话 → " + NEW_CHAT_URL)
+            page.goto(NEW_CHAT_URL, wait_until="domcontentloaded", timeout=60000)
             page.wait_for_timeout(5000)
         else:
+            print("留在当前对话继续 → " + (page.url or "?"))
             page.bring_to_front()
-            page.wait_for_timeout(1200)
+            page.wait_for_timeout(1500)
 
-        # A generated-image lightbox can leave a duplicate prompt textarea open.
-        # Close it and target the main thread composer for correction rounds.
-        page.keyboard.press("Escape")
-        page.wait_for_timeout(300)
-
+        # 截 baseline 前等已有图片加载稳定（修：--url 跳转对话后旧图未加载完
+        # 就截 baseline → 把已有的上一张误当新结果抓）。
         baseline = stable_baseline(page)
-        print("BASELINE:", (baseline or "none")[:100])
+        print("baseline(已稳定):", (baseline or "无")[:80])
 
-        if upload:
-            file_input = page.locator(IMAGE_INPUT).first
-            file_input.set_input_files(image_paths)
-            print("UPLOADED:", image_paths)
-            page.wait_for_timeout(8000)
+        # 1) 上传图（B 传原片；A 母版/每张传脸锚；A 系列扩展传 none 跳过）
+        if do_upload:
+            page.locator(IMG_ACCEPT).first.set_input_files(img_files)
+            print("已提交上传：", img_files)
+            page.wait_for_timeout(8000)  # 多张/大图上传留足时间
+        else:
+            print("不上传图（系列扩展，靠对话上下文锁人）")
 
-        composer = page.locator("#thread-bottom #prompt-textarea").last
-        if composer.count() == 0:
-            composer = page.locator("#prompt-textarea:visible").last
-        composer.wait_for(state="visible", timeout=30000)
-        composer.click()
-        composer.fill(prompt)
-        page.wait_for_timeout(800)
-        before = screenshot(page, "before_send.png")
+        # 2) 填提示词
+        box = page.locator("#prompt-textarea")
+        box.click()
+        box.fill(prompt)
+        page.wait_for_timeout(1000)
+        safe_shot(page, "before_send.png")
 
-        if not args.send:
-            payload = {
-                "sent": False,
-                "output": None,
-                "debug": str(before) if before else None,
-                "page_url": page.url,
-            }
-            if args.json:
-                print("RESULT_JSON=" + json.dumps(payload, ensure_ascii=False))
-            else:
-                print("DRY_RUN: composer filled; prompt not sent")
+        if not do_send:
+            print("未加 --send，停在发送前。确认无误后再带 --send 跑。")
             return 0
 
-        sent = False
-        for _ in range(45):
-            button = find_send_button(page)
-            if button:
+        # 3) 等上传完成并发送：优先点发送按钮（多套选择器），再校验确实提交。
+        #    教训：图还在上传时 box.press('Enter') 会被吞、不提交，所以改成等按钮可用再点。
+        send_sels = [
+            "button[data-testid='send-button']",
+            "button[aria-label='Send prompt']",
+            "button[aria-label*='Send']",
+            "button[aria-label*='发送']",
+            "#composer-submit-button",
+        ]
+
+        def find_send_btn():
+            for sel in send_sels:
+                b = page.locator(sel).first
                 try:
-                    button.click()
+                    if b.count() and b.is_visible() and b.is_enabled():
+                        return b
+                except Exception:
+                    pass
+            return None
+
+        sent = False
+        for _ in range(40):  # 最多 ~60s 等上传完成 + 发送按钮可用
+            btn = find_send_btn()
+            if btn:
+                try:
+                    btn.click()
                     sent = True
                     break
                 except Exception:
                     pass
-            page.wait_for_timeout(1200)
+            page.wait_for_timeout(1500)
         if not sent:
-            composer.click()
-            composer.press("Enter")
-
-        page.wait_for_timeout(2200)
+            box.click()
+            box.press("Enter")  # 兜底
+        # 校验确实提交：输入框清空 或 出现「停止生成」按钮
+        page.wait_for_timeout(2500)
         confirmed = False
-        for _ in range(10):
+        for _ in range(8):
+            stop = page.locator(
+                "button[data-testid='stop-button'], button[aria-label*='Stop'], button[aria-label*='停止']"
+            )
             try:
-                text = (composer.inner_text() or "").strip()
-                stop = page.locator(
-                    "button[data-testid='stop-button'],"
-                    "button[aria-label*='Stop'],"
-                    "button[aria-label*='停止']"
-                ).first
-                if not text or (stop.count() and stop.is_visible()):
+                if stop.count() and stop.first.is_visible():
                     confirmed = True
                     break
             except Exception:
                 pass
-            page.wait_for_timeout(1200)
-        after_submit = screenshot(page, "after_submit.png")
+            try:
+                if (box.inner_text() or "").strip() == "":
+                    confirmed = True
+                    break
+            except Exception:
+                pass
+            page.wait_for_timeout(1500)
+        safe_shot(page, "after_submit.png")
         if not confirmed:
-            print("ERROR: send was not confirmed", file=sys.stderr)
-            return 4
+            print("⚠️ 发送未确认提交，停下诊断（看 before_send.png / after_submit.png）。")
+            return 2
+        print("已确认提交，等待出图…")
 
+        # 4) 轮询等「不同于 baseline 的新图」稳定（image2 可能思考 3-5 分钟）
+        #    保险：真生成都 >40s，前 MIN_WAIT 秒一律不取图，防止误抓刚上传的锚图/旧图。
         send_time = time.time()
-        last_source = None
+        MIN_WAIT = 30
+        last_src = None
         stable = 0
-        result_source = None
-        deadline = send_time + max(60, args.timeout)
+        deadline = time.time() + 600
+        result_src = None
         while time.time() < deadline:
-            page.wait_for_timeout(5000)
-            source = latest_generated_source(page)
-            if source and source != baseline:
-                if source == last_source:
+            page.wait_for_timeout(6000)
+            if time.time() - send_time < MIN_WAIT:
+                print(f"  …生成中（前 {MIN_WAIT}s 不取图）")
+                continue
+            src = latest_result_src(page)
+            if src and "data:image" not in src and src != baseline:
+                if src == last_src:
                     stable += 1
                 else:
                     stable = 0
-                last_source = source
-                if stable >= 1 and time.time() - send_time >= 25:
-                    result_source = source
+                last_src = src
+                if stable >= 1:  # 连续两次同一 src 视为生成完成
+                    result_src = src
                     break
-            print(
-                f"WAIT new={'Y' if source and source != baseline else 'N'} "
-                f"stable={stable}"
-            )
+            print(f"  …等待中 newimg={'Y' if (src and src != baseline) else 'N'} stable={stable}")
 
-        after_send = screenshot(page, "after_send.png")
-        if not result_source:
-            print("ERROR: timed out waiting for a stable generated image", file=sys.stderr)
-            return 5
+        safe_shot(page, "after_send.png")
+        if not result_src:
+            print("⚠️ 超时未拿到稳定新图，看 after_send.png 诊断。")
+            return 1
 
-        encoded = page.evaluate(
-            """async url => {
-                const response = await fetch(url);
-                if (!response.ok) throw new Error(`HTTP ${response.status}`);
-                const blob = await response.blob();
-                return await new Promise((resolve, reject) => {
-                    const reader = new FileReader();
-                    reader.onload = () => resolve(reader.result.split(',')[1]);
-                    reader.onerror = reject;
-                    reader.readAsDataURL(blob);
+        # 5) 用页面已登录上下文把图片抓成 base64 存盘
+        print("结果图 src:", result_src[:80])
+        b64 = page.evaluate(
+            """async (url) => {
+                const r = await fetch(url);
+                const b = await r.blob();
+                return await new Promise(res => {
+                    const fr = new FileReader();
+                    fr.onload = () => res(fr.result.split(',')[1]);
+                    fr.readAsDataURL(b);
                 });
             }""",
-            result_source,
+            result_src,
         )
-        output.write_bytes(base64.b64decode(encoded))
-        payload = {
-            "sent": True,
-            "output": str(output),
-            "bytes": output.stat().st_size,
-            "page_url": page.url,
-            "source_url": result_source,
-            "debug_before": str(before) if before else None,
-            "debug_submit": str(after_submit) if after_submit else None,
-            "debug_result": str(after_send) if after_send else None,
-        }
-        if args.json:
-            print("RESULT_JSON=" + json.dumps(payload, ensure_ascii=False))
-        else:
-            print("SAVED:", output)
-        return 0
+        out_path = GEN_DIR / out_name
+        out_path.write_bytes(base64.b64decode(b64))
+        print("✅ 已保存：", out_path)
+    return 0
 
 
 if __name__ == "__main__":

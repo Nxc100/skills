@@ -1,5 +1,5 @@
-r"""拼「原图 + 本轮结果」横向对比图，供按手册逐项 QC 打分。
-用法： python qc_sheet.py <out.png> <原图> <本轮结果>
+r"""拼「原图 + 候选」横向对比图，供按手册逐项 QC 打分。
+用法： python qc_sheet.py <out.png> <原图> <候选1> [候选2 候选3 ...]
 首图标 ORIG，其余 C1..Cn；统一高度、白底间隙、顶部标签条（标签用 ASCII，避免无中文字体环境乱码）。"""
 from __future__ import annotations
 

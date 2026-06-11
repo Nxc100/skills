@@ -7,7 +7,6 @@ from __future__ import annotations
 import base64
 import sys
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
 
 from playwright.sync_api import sync_playwright
 
@@ -23,15 +22,8 @@ DEBUG_DIR = ROOT / "output" / "_debug"
 GEN_DIR.mkdir(parents=True, exist_ok=True)
 DEBUG_DIR.mkdir(parents=True, exist_ok=True)
 
-def is_generated(src: str, alt: str) -> bool:
-    if not src or src.startswith("data:") or "estuary" not in src:
-        return False
-    params = parse_qs(urlparse(src).query)
-    return (
-        params.get("p") == ["fsns"]
-        or alt.startswith("已生成图片")
-        or alt.lower().startswith("generated image")
-    )
+# 上传原图的 alt 是文件名；生成图 alt 以「已生成图片」开头。必须排除上传原图。
+UPLOAD_EXTS = (".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".heic")
 
 
 def main() -> int:
@@ -47,12 +39,18 @@ def main() -> int:
         n = loc.count()
         print(f"  main img[alt] -> {n}")
         chosen = None
+        nonupload = None
         for i in range(n - 1, -1, -1):
             src = loc.nth(i).get_attribute("src")
             alt = (loc.nth(i).get_attribute("alt") or "")
-            if is_generated(src, alt):
+            if not src or src.startswith("data:") or "backend-api/estuary/content" not in src:
+                continue
+            if alt.startswith("已生成图片"):
                 chosen = src
                 break
+            if not alt.strip().lower().endswith(UPLOAD_EXTS) and nonupload is None:
+                nonupload = src
+        chosen = chosen or nonupload
         if chosen:
             print("  CHOSEN:", chosen[:90])
 
@@ -76,11 +74,7 @@ def main() -> int:
             }""",
             chosen,
         )
-        out_path = Path(out_name).expanduser()
-        if not out_path.is_absolute():
-            out_path = GEN_DIR / out_path
-        out_path = out_path.resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path = GEN_DIR / out_name
         out_path.write_bytes(base64.b64decode(b64))
         print("OK saved:", out_path, out_path.stat().st_size, "bytes")
     return 0

@@ -1,11 +1,10 @@
 {
-  "_note": "步步生花第二季场景库(23条·series=bbsh，当前22条启用、1条因水印禁用)。一本相册按 series 抽场景；景别×场景：full→花径path；medium/close→散花scatter；close/closeup→花毯field。comp_prompt 只描述构图，双图模式以 scenes\\<id>.jpg 的真实plate为准。",
+  "_note": "步步生花第二季场景库(23条·series=bbsh)。一本相册按 series 抽场景；景别×场景：full→花径path；medium/close→散花scatter；close/closeup→花毯field。字段见各条。comp_prompt 已删光照/天气句只留构图，双图模式下实际以 scenes\\<id>.jpg 这张真实plate为准。",
   "scenes": [
     {
       "id": "bbsh_open01",
       "file": "bbsh_open01.jpg",
       "series": "bbsh",
-      "priority": 10,
       "source": "微信：PSYOUYA  优雅高端修图培训 (6).jpg",
       "light": "neutral",
       "composition": "long_path_Scurve",
@@ -14,13 +13,34 @@
         "full"
       ],
       "comp_prompt": "开阔、修剪整齐的绿色草坪上，一条由淡粉、浅樱、奶白色玫瑰花瓣与细碎小花铺成的蜿蜒花径，自画面前景向纵深呈柔和 S 形延展、由密渐疏、最终散为零星花瓣融入草地，两侧为平整开阔草地。",
-      "notes": "开阔草坪·粉白S形花径·全身首选"
+      "notes": "开阔草坪·粉白S形花径·全身首选",
+      "lead_dir": "center",
+      "supports_train": true,
+      "view_angle": "high",
+      "ground_amount": "full",
+      "backdrop": "none",
+      "figure_anchor": {
+        "foot": [
+          0.45,
+          0.87
+        ],
+        "zone": [
+          0.3,
+          0.55,
+          0.6,
+          0.95
+        ],
+        "ground_y": 0.87,
+        "max_shot": "full"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "mid"
     },
     {
       "id": "bbsh_open02",
       "file": "bbsh_open02.jpg",
       "series": "bbsh",
-      "priority": 11,
       "source": "微信：PSYOUYA  优雅高端修图培训 (30).jpg",
       "light": "neutral",
       "composition": "long_path_Scurve",
@@ -29,13 +49,34 @@
         "full"
       ],
       "comp_prompt": "开阔、修剪整齐的绿色草坪上，一条由淡粉、浅樱、奶白色玫瑰花瓣与细碎小花铺成的蜿蜒花径，自画面前景向纵深呈柔和 S 形延展、由密渐疏、最终散为零星花瓣融入草地，两侧为平整开阔草地。",
-      "notes": "开阔草坪·粉白S形花径·全身首选"
+      "notes": "开阔草坪·粉白S形花径·全身首选",
+      "lead_dir": "right",
+      "supports_train": true,
+      "view_angle": "high",
+      "ground_amount": "full",
+      "backdrop": "none",
+      "figure_anchor": {
+        "foot": [
+          0.45,
+          0.87
+        ],
+        "zone": [
+          0.3,
+          0.55,
+          0.6,
+          0.95
+        ],
+        "ground_y": 0.87,
+        "max_shot": "full"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "mid"
     },
     {
       "id": "bbsh_open03",
       "file": "bbsh_open03.jpg",
       "series": "bbsh",
-      "priority": 12,
       "source": "微信：PSYOUYA  优雅高端修图培训 (62).jpg",
       "light": "neutral",
       "composition": "long_path_Scurve",
@@ -44,13 +85,34 @@
         "full"
       ],
       "comp_prompt": "开阔、修剪整齐的绿色草坪上，一条由淡粉、浅樱、奶白色玫瑰花瓣与细碎小花铺成的蜿蜒花径，自画面前景向纵深呈柔和 S 形延展、由密渐疏、最终散为零星花瓣融入草地，两侧为平整开阔草地。",
-      "notes": "开阔草坪·粉白S形花径·全身首选"
+      "notes": "开阔草坪·粉白S形花径·全身首选",
+      "lead_dir": "center",
+      "supports_train": true,
+      "view_angle": "high",
+      "ground_amount": "full",
+      "backdrop": "open",
+      "figure_anchor": {
+        "foot": [
+          0.45,
+          0.87
+        ],
+        "zone": [
+          0.3,
+          0.55,
+          0.6,
+          0.95
+        ],
+        "ground_y": 0.87,
+        "max_shot": "full"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "mid"
     },
     {
       "id": "bbsh_open04",
       "file": "bbsh_open04.jpg",
       "series": "bbsh",
-      "priority": 13,
       "source": "微信：PSYOUYA  优雅高端修图培训 (34).jpg",
       "light": "neutral",
       "composition": "long_path_Scurve",
@@ -59,13 +121,34 @@
         "full"
       ],
       "comp_prompt": "开阔、修剪整齐的绿色草坪上，一条由淡粉、浅樱、奶白色玫瑰花瓣与细碎小花铺成的蜿蜒花径，自画面前景向纵深呈柔和 S 形延展、由密渐疏、最终散为零星花瓣融入草地，两侧为平整开阔草地。",
-      "notes": "开阔草坪·粉白S形花径·全身首选"
+      "notes": "开阔草坪·粉白S形花径·全身首选",
+      "lead_dir": "left",
+      "supports_train": true,
+      "view_angle": "high",
+      "ground_amount": "full",
+      "backdrop": "open",
+      "figure_anchor": {
+        "foot": [
+          0.45,
+          0.87
+        ],
+        "zone": [
+          0.3,
+          0.55,
+          0.6,
+          0.95
+        ],
+        "ground_y": 0.87,
+        "max_shot": "full"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "mid"
     },
     {
       "id": "bbsh_open05",
       "file": "bbsh_open05.jpg",
       "series": "bbsh",
-      "priority": 14,
       "source": "微信：PSYOUYA  优雅高端修图培训 (48).jpg",
       "light": "neutral",
       "composition": "long_path_Scurve",
@@ -74,13 +157,34 @@
         "full"
       ],
       "comp_prompt": "开阔、修剪整齐的绿色草坪上，一条由淡粉、浅樱、奶白色玫瑰花瓣与细碎小花铺成的蜿蜒花径，自画面前景向纵深呈柔和 S 形延展、由密渐疏、最终散为零星花瓣融入草地，两侧为平整开阔草地。",
-      "notes": "开阔草坪·粉白S形花径·全身首选"
+      "notes": "开阔草坪·粉白S形花径·全身首选",
+      "lead_dir": "center",
+      "supports_train": true,
+      "view_angle": "high",
+      "ground_amount": "full",
+      "backdrop": "open",
+      "figure_anchor": {
+        "foot": [
+          0.45,
+          0.87
+        ],
+        "zone": [
+          0.3,
+          0.55,
+          0.6,
+          0.95
+        ],
+        "ground_y": 0.87,
+        "max_shot": "full"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "mid"
     },
     {
       "id": "bbsh_mtn01",
       "file": "bbsh_mtn01.jpg",
       "series": "bbsh",
-      "priority": 20,
       "source": "微信：PSYOUYA  优雅高端修图培训 (45).jpg",
       "light": "neutral",
       "composition": "long_path_Scurve",
@@ -89,13 +193,34 @@
         "full"
       ],
       "comp_prompt": "平整绿色草坪上，一条淡粉、浅樱、奶白色花瓣花径自前景向纵深 S 形延展、由密渐疏；中景为起伏草坡，远处是层叠青山与开阔天际线。",
-      "notes": "花径+远山天际·全身"
+      "notes": "花径+远山天际·全身",
+      "lead_dir": "center",
+      "supports_train": true,
+      "view_angle": "eye",
+      "ground_amount": "lots",
+      "backdrop": "hills",
+      "figure_anchor": {
+        "foot": [
+          0.45,
+          0.87
+        ],
+        "zone": [
+          0.3,
+          0.55,
+          0.6,
+          0.95
+        ],
+        "ground_y": 0.87,
+        "max_shot": "full"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "mid"
     },
     {
       "id": "bbsh_mtn02",
       "file": "bbsh_mtn02.jpg",
       "series": "bbsh",
-      "priority": 21,
       "source": "微信：PSYOUYA  优雅高端修图培训 (70).jpg",
       "light": "neutral",
       "composition": "long_path_Scurve",
@@ -104,13 +229,34 @@
         "full"
       ],
       "comp_prompt": "平整绿色草坪上，一条淡粉、浅樱、奶白色花瓣花径自前景向纵深 S 形延展、由密渐疏；中景为起伏草坡，远处是层叠青山与开阔天际线。",
-      "notes": "花径+远山天际·全身"
+      "notes": "花径+远山天际·全身",
+      "lead_dir": "right",
+      "supports_train": true,
+      "view_angle": "eye",
+      "ground_amount": "lots",
+      "backdrop": "hills",
+      "figure_anchor": {
+        "foot": [
+          0.45,
+          0.87
+        ],
+        "zone": [
+          0.3,
+          0.55,
+          0.6,
+          0.95
+        ],
+        "ground_y": 0.87,
+        "max_shot": "full"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "mid"
     },
     {
       "id": "bbsh_forest01",
       "file": "bbsh_forest01.jpg",
       "series": "bbsh",
-      "priority": 30,
       "source": "微信：PSYOUYA  优雅高端修图培训 (101).jpg",
       "light": "neutral",
       "composition": "long_path_Scurve",
@@ -119,14 +265,34 @@
         "full"
       ],
       "comp_prompt": "修剪整齐的草坪上，一条淡粉、浅樱、奶白色花瓣花径自前景蜿蜒向纵深延展、逐渐变窄变淡；中景到背景是浓密的绿色树林与树木掩映。",
-      "notes": "花径通向绿树林·全身"
+      "notes": "花径通向绿树林·全身",
+      "lead_dir": "right",
+      "supports_train": true,
+      "view_angle": "eye",
+      "ground_amount": "lots",
+      "backdrop": "forest",
+      "figure_anchor": {
+        "foot": [
+          0.45,
+          0.87
+        ],
+        "zone": [
+          0.3,
+          0.55,
+          0.6,
+          0.95
+        ],
+        "ground_y": 0.87,
+        "max_shot": "full"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "mid"
     },
     {
       "id": "bbsh_forest02",
       "file": "bbsh_forest02.jpg",
       "series": "bbsh",
-      "enabled": false,
-      "disabled_reason": "Visible third-party Chinese and English watermark/text.",
       "source": "微信：PSYOUYA  优雅高端修图培训 (40).jpg",
       "light": "neutral",
       "composition": "long_path_Scurve",
@@ -135,13 +301,34 @@
         "full"
       ],
       "comp_prompt": "修剪整齐的草坪上，一条淡粉、浅樱、奶白色花瓣花径自前景蜿蜒向纵深延展、逐渐变窄变淡；中景到背景是浓密的绿色树林与树木掩映。",
-      "notes": "禁用：可见第三方文字与水印"
+      "notes": "花径通向绿树林·全身",
+      "lead_dir": "left",
+      "supports_train": true,
+      "view_angle": "high",
+      "ground_amount": "lots",
+      "backdrop": "forest",
+      "figure_anchor": {
+        "foot": [
+          0.45,
+          0.87
+        ],
+        "zone": [
+          0.3,
+          0.55,
+          0.6,
+          0.95
+        ],
+        "ground_y": 0.87,
+        "max_shot": "full"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "mid"
     },
     {
       "id": "bbsh_warm01",
       "file": "bbsh_warm01.jpg",
       "series": "bbsh",
-      "priority": 5,
       "source": "微信：PSYOUYA  优雅高端修图培训 (49).jpg",
       "light": "warm_golden",
       "composition": "long_path_Scurve",
@@ -150,13 +337,34 @@
         "full"
       ],
       "comp_prompt": "开阔草坪上，一条淡粉、浅樱、奶白色花瓣花径自前景中央向纵深蜿蜒延伸、由密渐疏；远处通向开阔的水天交界与平远地平线，空间辽阔、视野开阔。",
-      "notes": "花径通向水天地平线·全身(暖调招牌)"
+      "notes": "花径通向水天地平线·全身(暖调招牌)",
+      "lead_dir": "right",
+      "supports_train": true,
+      "view_angle": "eye",
+      "ground_amount": "lots",
+      "backdrop": "water",
+      "figure_anchor": {
+        "foot": [
+          0.45,
+          0.87
+        ],
+        "zone": [
+          0.3,
+          0.55,
+          0.6,
+          0.95
+        ],
+        "ground_y": 0.87,
+        "max_shot": "full"
+      },
+      "has_fg_elements": true,
+      "mood": "dreamy",
+      "depth": "mid"
     },
     {
       "id": "bbsh_warm02",
       "file": "bbsh_warm02.jpg",
       "series": "bbsh",
-      "priority": 6,
       "source": "微信：PSYOUYA  优雅高端修图培训 (35).jpg",
       "light": "warm_golden",
       "composition": "long_path_Scurve",
@@ -165,13 +373,34 @@
         "full"
       ],
       "comp_prompt": "开阔草坪上，一条淡粉、浅樱、奶白色花瓣花径自前景中央向纵深蜿蜒延伸、由密渐疏；远处通向开阔的水天交界与平远地平线，空间辽阔、视野开阔。",
-      "notes": "花径通向水天地平线·全身(暖调招牌)"
+      "notes": "花径通向水天地平线·全身(暖调招牌)",
+      "lead_dir": "center",
+      "supports_train": true,
+      "view_angle": "low",
+      "ground_amount": "lots",
+      "backdrop": "open",
+      "figure_anchor": {
+        "foot": [
+          0.45,
+          0.87
+        ],
+        "zone": [
+          0.3,
+          0.55,
+          0.6,
+          0.95
+        ],
+        "ground_y": 0.87,
+        "max_shot": "full"
+      },
+      "has_fg_elements": true,
+      "mood": "rich",
+      "depth": "mid"
     },
     {
       "id": "bbsh_red01",
       "file": "bbsh_red01.jpg",
       "series": "bbsh",
-      "priority": 50,
       "source": "微信：PSYOUYA  优雅高端修图培训 (74).jpg",
       "light": "neutral",
       "composition": "long_path_Scurve",
@@ -180,7 +409,29 @@
         "full"
       ],
       "comp_prompt": "开阔绿色草坪上，一条由红色与暗红色玫瑰花瓣铺成的蜿蜒花径自前景向纵深 S 形延展、由密渐疏，两侧为平整草地，色彩浓郁。",
-      "notes": "红玫瑰花瓣花径·全身(红色主题)"
+      "notes": "红玫瑰花瓣花径·全身(红色主题)",
+      "lead_dir": "center",
+      "supports_train": true,
+      "view_angle": "high",
+      "ground_amount": "full",
+      "backdrop": "open",
+      "figure_anchor": {
+        "foot": [
+          0.45,
+          0.87
+        ],
+        "zone": [
+          0.3,
+          0.55,
+          0.6,
+          0.95
+        ],
+        "ground_y": 0.87,
+        "max_shot": "full"
+      },
+      "has_fg_elements": true,
+      "mood": "rich",
+      "depth": "mid"
     },
     {
       "id": "bbsh_scatter01",
@@ -195,7 +446,29 @@
         "close"
       ],
       "comp_prompt": "平整草坪上自然散落着大片淡粉、浅樱、奶白色玫瑰花瓣与点点小花，没有明显的单一路径，近处花瓣较密、向远处渐稀、贴合草地起伏、扁平贴地，背景是低矮的绿树带与草坡。",
-      "notes": "散花无路径·中景/近景下半框填充"
+      "notes": "散花无路径·中景/近景下半框填充",
+      "lead_dir": "none",
+      "supports_train": false,
+      "view_angle": "high",
+      "ground_amount": "full",
+      "backdrop": "forest",
+      "figure_anchor": {
+        "foot": [
+          0.5,
+          0.95
+        ],
+        "zone": [
+          0.28,
+          0.45,
+          0.72,
+          0.98
+        ],
+        "ground_y": 0.92,
+        "max_shot": "medium"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "mid"
     },
     {
       "id": "bbsh_scatter02",
@@ -210,7 +483,29 @@
         "close"
       ],
       "comp_prompt": "平整草坪上自然散落着大片淡粉、浅樱、奶白色玫瑰花瓣与点点小花，没有明显的单一路径，近处花瓣较密、向远处渐稀、贴合草地起伏、扁平贴地，背景是低矮的绿树带与草坡。",
-      "notes": "散花无路径·中景/近景下半框填充"
+      "notes": "散花无路径·中景/近景下半框填充",
+      "lead_dir": "none",
+      "supports_train": false,
+      "view_angle": "high",
+      "ground_amount": "full",
+      "backdrop": "none",
+      "figure_anchor": {
+        "foot": [
+          0.5,
+          0.95
+        ],
+        "zone": [
+          0.28,
+          0.45,
+          0.72,
+          0.98
+        ],
+        "ground_y": 0.92,
+        "max_shot": "medium"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "mid"
     },
     {
       "id": "bbsh_scatter03",
@@ -225,7 +520,29 @@
         "close"
       ],
       "comp_prompt": "平整草坪上自然散落着大片淡粉、浅樱、奶白色玫瑰花瓣与点点小花，没有明显的单一路径，近处花瓣较密、向远处渐稀、贴合草地起伏、扁平贴地，背景是低矮的绿树带与草坡。",
-      "notes": "散花无路径·中景/近景下半框填充"
+      "notes": "散花无路径·中景/近景下半框填充",
+      "lead_dir": "none",
+      "supports_train": false,
+      "view_angle": "high",
+      "ground_amount": "full",
+      "backdrop": "open",
+      "figure_anchor": {
+        "foot": [
+          0.5,
+          0.95
+        ],
+        "zone": [
+          0.28,
+          0.45,
+          0.72,
+          0.98
+        ],
+        "ground_y": 0.92,
+        "max_shot": "medium"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "mid"
     },
     {
       "id": "bbsh_scatter04",
@@ -240,7 +557,29 @@
         "close"
       ],
       "comp_prompt": "平整草坪上自然散落着大片淡粉、浅樱、奶白色玫瑰花瓣与点点小花，没有明显的单一路径，近处花瓣较密、向远处渐稀、贴合草地起伏、扁平贴地，背景是低矮的绿树带与草坡。",
-      "notes": "散花无路径·中景/近景下半框填充"
+      "notes": "散花无路径·中景/近景下半框填充",
+      "lead_dir": "none",
+      "supports_train": false,
+      "view_angle": "eye",
+      "ground_amount": "lots",
+      "backdrop": "hills",
+      "figure_anchor": {
+        "foot": [
+          0.5,
+          0.95
+        ],
+        "zone": [
+          0.28,
+          0.45,
+          0.72,
+          0.98
+        ],
+        "ground_y": 0.92,
+        "max_shot": "medium"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "mid"
     },
     {
       "id": "bbsh_scatter05",
@@ -255,7 +594,29 @@
         "close"
       ],
       "comp_prompt": "平整草坪上自然散落着大片淡粉、浅樱、奶白色玫瑰花瓣与点点小花，没有明显的单一路径，近处花瓣较密、向远处渐稀、贴合草地起伏、扁平贴地，背景是低矮的绿树带与草坡。",
-      "notes": "散花无路径·中景/近景下半框填充"
+      "notes": "散花无路径·中景/近景下半框填充",
+      "lead_dir": "none",
+      "supports_train": false,
+      "view_angle": "high",
+      "ground_amount": "full",
+      "backdrop": "open",
+      "figure_anchor": {
+        "foot": [
+          0.5,
+          0.95
+        ],
+        "zone": [
+          0.28,
+          0.45,
+          0.72,
+          0.98
+        ],
+        "ground_y": 0.92,
+        "max_shot": "medium"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "mid"
     },
     {
       "id": "bbsh_scatter06",
@@ -270,7 +631,29 @@
         "close"
       ],
       "comp_prompt": "平整草坪上自然散落着大片淡粉、浅樱、奶白色玫瑰花瓣与点点小花，没有明显的单一路径，近处花瓣较密、向远处渐稀、贴合草地起伏、扁平贴地，背景是低矮的绿树带与草坡。",
-      "notes": "散花无路径·中景/近景下半框填充"
+      "notes": "散花无路径·中景/近景下半框填充",
+      "lead_dir": "none",
+      "supports_train": false,
+      "view_angle": "high",
+      "ground_amount": "full",
+      "backdrop": "forest",
+      "figure_anchor": {
+        "foot": [
+          0.5,
+          0.95
+        ],
+        "zone": [
+          0.28,
+          0.45,
+          0.72,
+          0.98
+        ],
+        "ground_y": 0.92,
+        "max_shot": "medium"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "mid"
     },
     {
       "id": "bbsh_scatter07",
@@ -285,7 +668,29 @@
         "close"
       ],
       "comp_prompt": "平整草坪上自然散落着大片淡粉、浅樱、奶白色玫瑰花瓣与点点小花，没有明显的单一路径，近处花瓣较密、向远处渐稀、贴合草地起伏、扁平贴地，背景是低矮的绿树带与草坡。",
-      "notes": "散花无路径·中景/近景下半框填充"
+      "notes": "散花无路径·中景/近景下半框填充",
+      "lead_dir": "none",
+      "supports_train": false,
+      "view_angle": "eye",
+      "ground_amount": "lots",
+      "backdrop": "hills",
+      "figure_anchor": {
+        "foot": [
+          0.5,
+          0.95
+        ],
+        "zone": [
+          0.28,
+          0.45,
+          0.72,
+          0.98
+        ],
+        "ground_y": 0.92,
+        "max_shot": "medium"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "mid"
     },
     {
       "id": "bbsh_field01",
@@ -301,7 +706,29 @@
         "medium"
       ],
       "comp_prompt": "开阔草坪上铺撒着大量淡粉与奶白色花瓣与细碎小花，由近及远疏密变化、覆盖大片地面形成柔软花毯质感，背景是一道浓密的绿色树林带与开阔草坡。",
-      "notes": "花瓣花毯·近景/特写虚化铺底"
+      "notes": "花瓣花毯·近景/特写虚化铺底",
+      "lead_dir": "none",
+      "supports_train": false,
+      "view_angle": "eye",
+      "ground_amount": "lots",
+      "backdrop": "forest",
+      "figure_anchor": {
+        "foot": [
+          0.5,
+          0.97
+        ],
+        "zone": [
+          0.2,
+          0.55,
+          0.8,
+          0.99
+        ],
+        "ground_y": 0.95,
+        "max_shot": "medium"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "shallow"
     },
     {
       "id": "bbsh_field02",
@@ -317,7 +744,29 @@
         "medium"
       ],
       "comp_prompt": "开阔草坪上铺撒着大量淡粉与奶白色花瓣与细碎小花，由近及远疏密变化、覆盖大片地面形成柔软花毯质感，背景是一道浓密的绿色树林带与开阔草坡。",
-      "notes": "花瓣花毯·近景/特写虚化铺底"
+      "notes": "花瓣花毯·近景/特写虚化铺底",
+      "lead_dir": "none",
+      "supports_train": false,
+      "view_angle": "eye",
+      "ground_amount": "lots",
+      "backdrop": "hills",
+      "figure_anchor": {
+        "foot": [
+          0.5,
+          0.97
+        ],
+        "zone": [
+          0.2,
+          0.55,
+          0.8,
+          0.99
+        ],
+        "ground_y": 0.95,
+        "max_shot": "medium"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "shallow"
     },
     {
       "id": "bbsh_field03",
@@ -333,7 +782,29 @@
         "medium"
       ],
       "comp_prompt": "开阔草坪上铺撒着大量淡粉与奶白色花瓣与细碎小花，由近及远疏密变化、覆盖大片地面形成柔软花毯质感，背景是一道浓密的绿色树林带与开阔草坡。",
-      "notes": "花瓣花毯·近景/特写虚化铺底"
+      "notes": "花瓣花毯·近景/特写虚化铺底",
+      "lead_dir": "none",
+      "supports_train": false,
+      "view_angle": "eye",
+      "ground_amount": "full",
+      "backdrop": "forest",
+      "figure_anchor": {
+        "foot": [
+          0.5,
+          0.97
+        ],
+        "zone": [
+          0.2,
+          0.55,
+          0.8,
+          0.99
+        ],
+        "ground_y": 0.95,
+        "max_shot": "medium"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "shallow"
     },
     {
       "id": "bbsh_field04",
@@ -349,7 +820,30 @@
         "medium"
       ],
       "comp_prompt": "开阔草坪上铺撒着大量淡粉与奶白色花瓣与细碎小花，由近及远疏密变化、覆盖大片地面形成柔软花毯质感，背景是一道浓密的绿色树林带与开阔草坡。",
-      "notes": "花瓣花毯·近景/特写虚化铺底"
+      "notes": "花瓣花毯·近景/特写虚化铺底",
+      "lead_dir": "none",
+      "supports_train": false,
+      "view_angle": "high",
+      "ground_amount": "full",
+      "backdrop": "open",
+      "figure_anchor": {
+        "foot": [
+          0.5,
+          0.97
+        ],
+        "zone": [
+          0.2,
+          0.55,
+          0.8,
+          0.99
+        ],
+        "ground_y": 0.95,
+        "max_shot": "medium"
+      },
+      "has_fg_elements": true,
+      "mood": "fresh",
+      "depth": "shallow"
     }
-  ]
+  ],
+  "_schema_version": "v2.1-P1"
 }

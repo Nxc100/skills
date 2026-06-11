@@ -2,20 +2,20 @@ r"""Workflow C·生产化批量层（c_batch）：manifest 状态机。
 把"逐张出图 + 逐张QC"做成可记账、可断点续跑的生产流程；出图仍走现有 run_one.py / grab_last.py（同一 Edge 通道），本脚本不直接碰浏览器。
 
 ⛔ 纪律（与 SKILL.md 铁律对齐）：
-  - 不是盲跑批量：run 默认一次只处理 1 单（--max 1）且只生成 1 张，出完必须 qc → select 才继续。
+  - 不是盲跑批量：run 默认一次只处理 1 单（--max 1），出完该单必须 qc → select 才继续（铁律2）。
   - 用户当次发话才出图：run 必须显式带 --send 才会真出图；不带 = 干跑校验机制（铁律3）。
 
 子命令：
   init <client>                                  扫 input\<client>\ 建 manifest（jobs\<client>\manifest.json）
   set  <client> [--url U] [--key warm|overcast]
-       [--no NN --shot S --subjects 1|2 --scene ID [--candidates 1]]
+       [--no NN --shot S --subjects 1|2 --scene ID [--candidates N]]
                                                  写回客户级/单子级字段（看图判定后用它写，别手改 JSON）
   prompt <client> [--no NN]                      对已填 shot+scene 的单子调 match_scene 装配提示词
   run  <client> [--no NN] [--max 1] [--send|--dry]
-                                                 逐单生成一个结果（exit2 自动免费重试一次；exit1 自动 grab_last 补抓）
-  qc   <client> --no NN                          生成「原图+本轮结果」对比图（output\qc\），按手册打分
-  select <client> --no NN (--pick 1 | --fail) [--notes "..."]
-                                                 记录本轮通过或判废；只接受 QC 合格结果
+                                                 逐单出候选（exit2 自动免费重试一次；exit1 自动 grab_last 补抓）
+  qc   <client> --no NN                          生成「原图+候选」对比拼图（output\qc\），按手册打分
+  select <client> --no NN (--pick N | --fail) [--notes "..."]
+                                                 记选片或判废；选片自动检测是否需 Topaz 放大
   collect <client>                               已选片归集到 output\final\<client>\，列待放大清单
   status <client>                                看全部单子状态
 
@@ -31,6 +31,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import scene_lib  # 场景 plate 统一从共享素材库解析（外置，不随 skill 走）
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -50,7 +52,10 @@ TPL = ROOT / "templates" / "人物入景_通用块与模板.md"
 TPL_REF = ROOT / "templates" / "人物入景_双图暖金版.md"
 
 SHOT_SET = {"full", "medium", "close", "closeup"}
+DEF_CAND = {"full": 3, "medium": 3, "close": 3, "closeup": 4}  # closeup 脸漂最高发，默认多出 1 张
+SCALE_LABEL = {"full": "全身70-85%", "medium": "腰胯上60-75%", "close": "胸以上", "closeup": "脸肩特写"}
 EXTS = {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".bmp"}
+UPSCALE_EDGE = 1900  # 长边低于此像素 → 标记需 Topaz 放大
 
 
 def mpath(client: str) -> Path:
@@ -102,23 +107,39 @@ def scene_file(scene_id: str) -> str:
     return scene_id + ".jpg"
 
 
-def rank_candidates(shot: str, series: str | None = None, tone: str = "natural") -> list[str]:
+def rank_candidates(shot: str, series: str | None = None) -> list[str]:
     """调 match_scene --rank-only 拿该景别的排序候选 id（供自动选景排重）；可按 series 限定概念池。"""
     cmd = [sys.executable, str(SCRIPTS / "match_scene.py"),
-           "--rank-only", "--shot", shot, "--tone", tone, "--catalog", str(CATALOG)]
+           "--rank-only", "--shot", shot, "--catalog", str(CATALOG)]
     if series:
         cmd += ["--series", series]
     r = subprocess.run(cmd, capture_output=True, text=True)
     return [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
 
 
+def load_catalog() -> dict:
+    """读 catalog → {id: 条目}，给 plan 取 plate 的 figure_anchor/view_angle/lead_dir。"""
+    try:
+        data = json.loads(CATALOG.read_text(encoding="utf-8"))
+        return {s["id"]: s for s in data.get("scenes", [])}
+    except Exception:
+        return {}
+
+
 def img_arg(j: dict) -> str:
-    """双图上传参数：人物原片[,场景plate]（逗号分隔，run_one 支持多图）。"""
+    """双图上传参数：人物原片[,场景plate]（逗号分隔，run_one 支持多图）。
+    plate 优先按场景 id 从共享库解析（机器无关、旧 manifest 也自动外置）；
+    再回退旧 manifest 里 ROOT 相对的 scene_file。"""
     person = str((ROOT / j["input"]).resolve())
-    if j.get("scene_file"):
-        plate = (ROOT / j["scene_file"]).resolve()
-        if plate.exists():
-            return f"{person},{plate}"
+    plate = None
+    if j.get("scene"):
+        plate = scene_lib.resolve_plate_by_id(j["scene"])  # 共享库优先
+    if (plate is None or not plate.exists()) and j.get("scene_file"):
+        cand = (ROOT / j["scene_file"]).resolve()           # 旧 manifest 兼容
+        if cand.exists():
+            plate = cand
+    if plate is not None and plate.exists():
+        return f"{person},{plate}"
     return person
 
 
@@ -148,7 +169,7 @@ def cmd_init(a):
             "shot": None,           # full|medium|close|closeup，按《景别判定与QC手册》判
             "scene": None,          # catalog.json 的场景 id；不填则 prompt 时自动选景(排重)
             "scene_file": None,     # 自动/手动选景后记录的 plate 相对路径（双图上传用）
-            "candidates": 1,        # 兼容字段；流程固定每次只生成 1 张并立即 QC
+            "candidates": None,     # 不填则按景别默认（closeup=4，其余 3）
             "prompt": None,
             "tpl_md5": None,
             "status": "pending",
@@ -156,6 +177,8 @@ def cmd_init(a):
             "selected": None,
             "needs_upscale": None,
             "qc_notes": "",
+            "attrs": None,          # person_attrs(看图判定的人物侧维度)，set --attrs '{...}' 写
+            "plan": None,           # plan 步写：选中场景+比例参数+低置信，排片速览的单一真源
         })
     save(a.client, d)
     print(f"✅ 已建 manifest：{mpath(a.client)}（{len(files)} 单）")
@@ -199,10 +222,14 @@ def cmd_set(a):
             job["scene"] = a.scene
             changed = True
         if a.candidates:
-            if a.candidates != 1:
-                raise SystemExit("--candidates 只允许 1：每次生成一张并立即 QC，合格即停止")
             job["candidates"] = a.candidates
             changed = True
+        if a.attrs:
+            try:
+                job["attrs"] = json.loads(a.attrs)
+                changed = True
+            except Exception as e:
+                raise SystemExit(f"--attrs 不是合法 JSON：{e}")
         # 改过 shot/scene 的废单 → 允许重新走 prompt
         if job["status"] == "qc_fail" and (a.shot or a.scene):
             job["status"] = "pending"
@@ -230,7 +257,7 @@ def cmd_prompt(a):
             continue
         # 自动选景（排重）：未手动指定 scene 时，按景别排序候选挑第一个未被占用的
         if not j["scene"]:
-            cands = rank_candidates(j["shot"], d.get("series"), d.get("key") or "natural")
+            cands = rank_candidates(j["shot"], d.get("series"))
             if not cands:
                 print(f"跳过 {j['no']}：catalog 里没有适配 {j['shot']} 的场景")
                 continue
@@ -250,11 +277,49 @@ def cmd_prompt(a):
             print(f"❌ {j['no']} 装配失败（看上方 match_scene 报错）")
             continue
         j["prompt"] = f"output/prompts/{a.client}_{j['no']}.md"
-        j["scene_file"] = f"scenes/{scene_file(j['scene'])}"
+        j["scene_file"] = scene_lib.plate_record(j["scene"]) or f"scenes/{scene_file(j['scene'])}"
         j["tpl_md5"] = h
         j["status"] = "prompted"
         print(f"✅ {j['no']} 双图提示词就绪 → {outp.name}  场景={j['scene']}→{j['scene_file']}  (tpl_md5={h})")
     save(a.client, d)
+
+
+def cmd_plan(a):
+    """排片速览：逐单(自动)选景、把 选中plate+比例参数+低置信 写进每单 plan 字段(单一真源)，并渲染成表。
+    用户改＝改字段(set)，prompt 永远读字段，杜绝'审过的≠出的'。"""
+    d = load(a.client)
+    cat = load_catalog()
+    rows = []
+    for j in d["jobs"]:
+        if not j["shot"]:
+            continue
+        if not j["scene"]:  # 自动选景(排重)，和 prompt 同逻辑
+            cands = rank_candidates(j["shot"], d.get("series"))
+            used = {x["scene"] for x in d["jobs"] if x.get("scene") and x["no"] != j["no"]}
+            pick = next((c for c in cands if c not in used), cands[0] if cands else None)
+            if pick:
+                j["scene"] = pick
+                j["scene_file"] = scene_lib.plate_record(pick) or f"scenes/{scene_file(pick)}"
+        plate = cat.get(j["scene"] or "", {})
+        fa = plate.get("figure_anchor") or {}
+        conf = (j.get("attrs") or {}).get("confidence") or {}
+        low = [k for k, v in conf.items() if v == "low"]
+        j["plan"] = {
+            "scene": j["scene"], "scene_file": j.get("scene_file"),
+            "view_angle": plate.get("view_angle"), "lead_dir": plate.get("lead_dir"),
+            "max_shot": fa.get("max_shot"), "scale": SCALE_LABEL.get(j["shot"]),
+            "subjects": j.get("subjects"), "low_conf": low,
+        }
+        rows.append(j)
+    save(a.client, d)
+    print(f"客户 {d['client']} | 概念 {d.get('series') or '未定'} | 基调 {d.get('key') or '默认natural'} | 共 {len(rows)} 单")
+    print(f"{'no':<4}{'shot':<8}{'subj':<5}{'scene':<18}{'机位':<6}{'走向':<7}{'占比':<13}{'低置信'}")
+    for j in rows:
+        p = j["plan"]
+        print(f"{j['no']:<4}{(j['shot'] or '-'):<8}{str(p['subjects'] or '-'):<5}{(p['scene'] or '-'):<18}"
+              f"{(p['view_angle'] or '-'):<6}{(p['lead_dir'] or '-'):<7}{(p['scale'] or '-'):<13}"
+              f"{(','.join(p['low_conf']) if p['low_conf'] else '-')}")
+    print("\n排片速览=manifest 的 plan 字段(单一真源)。要改某单：set --no NN --scene/--shot/--subjects/--attrs 后再 plan 刷新；满意后 prompt → run。")
 
 
 def _run_once(cmd: list[str]) -> int:
@@ -283,8 +348,8 @@ def cmd_run(a):
         print("（干跑完成：看 output\\_debug\\before_send.png 确认词已填。正式出图加 --send。）")
         return
     for j in todo:
-        n = 1
-        print(f"=== 单子 {j['no']}（{j['shot']} / {j['scene']}）生成 1 张并立即 QC ===")
+        n = j.get("candidates") or DEF_CAND[j["shot"]]
+        print(f"=== 单子 {j['no']}（{j['shot']} / {j['scene']}）出 {n} 张候选 ===")
         outs = []
         for i in range(1, n + 1):
             name = f"{a.client}_{j['no']}_c{i}.png"
@@ -300,16 +365,16 @@ def cmd_run(a):
                 subprocess.run([sys.executable, str(SCRIPTS / "grab_last.py"), name])
             if (GEN / name).exists():
                 outs.append(name)
-                print(f"  ✅ 本轮结果：{name}")
+                print(f"  ✅ 候选 {i}/{n}：{name}")
             else:
-                print("  ❌ 本轮未拿到文件（看 _debug 截图诊断）")
+                print(f"  ❌ 候选 {i}/{n} 未拿到文件（看 _debug 截图诊断）")
         j["outputs"] = outs
         j["status"] = "awaiting_qc" if outs else "prompted"
         save(a.client, d)
         if outs:
             print(f"→ 该单出完，请立即 QC（铁律2）：python c_batch.py qc {a.client} --no {j['no']}")
         else:
-            print("→ 本轮未取得结果，状态留在 prompted，排障后重跑。")
+            print("→ 全部候选失败，状态留在 prompted，排障后重跑。")
 
 
 def cmd_qc(a):
@@ -318,7 +383,7 @@ def cmd_qc(a):
     if not j:
         raise SystemExit(f"没有单子 no={a.no}")
     if not j["outputs"]:
-        raise SystemExit("该单还没有本轮结果（先 run）")
+        raise SystemExit("该单还没有候选（先 run）")
     QCDIR.mkdir(parents=True, exist_ok=True)
     out = QCDIR / f"{a.client}_{a.no}_qc.png"
     imgs = [str((ROOT / j["input"]).resolve())] + [str(GEN / o) for o in j["outputs"]]
@@ -326,12 +391,13 @@ def cmd_qc(a):
     if rc != 0:
         raise SystemExit("拼 QC 对比图失败")
     print(f"✅ QC 对比图：{out}")
-    print("对照 templates\\景别判定与QC手册.md 逐项检查（全部通过才可 select）；")
-    print(f"  通过并结束该单：python c_batch.py select {a.client} --no {a.no} --pick 1 [--notes \"...\"]")
-    print(f"  不通过：python c_batch.py select {a.client} --no {a.no} --fail --notes \"失败项和原因\"")
+    print("对照 templates\\景别判定与QC手册.md 的 2C 评分单逐项打勾（9 项全✓才可 select）；")
+    print(f"  通过：python c_batch.py select {a.client} --no {a.no} --pick <N> [--notes \"...\"]")
+    print(f"  全废：python c_batch.py select {a.client} --no {a.no} --fail --notes \"原因\"")
 
 
 def cmd_select(a):
+    from PIL import Image
     d = load(a.client)
     j = next((x for x in d["jobs"] if x["no"] == a.no), None)
     if not j:
@@ -340,30 +406,41 @@ def cmd_select(a):
         j["status"] = "qc_fail"
         j["qc_notes"] = (j["qc_notes"] + " | " if j["qc_notes"] else "") + (a.notes or "qc_fail")
         save(a.client, d)
-        print(f"已判废 {a.no}。请用 set --no {a.no} --scene/--shot 调整，再重新 prompt；qc_fail 不能直接 run。")
+        print(f"已判废 {a.no}。改打法：set --no {a.no} --scene/--shot 调整后重新 prompt；或直接重 run 换候选。")
         return
     if not a.pick:
         raise SystemExit("要么 --pick N 选片，要么 --fail 判废")
     name = f"{a.client}_{a.no}_c{a.pick}.png"
-    if name not in j.get("outputs", []):
-        raise SystemExit(f"{name} 不是该单本轮结果，拒绝接受旧文件或未 QC 文件")
     p = GEN / name
     if not p.exists():
-        raise SystemExit(f"找不到本轮结果文件 {p}")
+        raise SystemExit(f"找不到候选文件 {p}")
+    with Image.open(p) as im:
+        long_edge = max(im.size)
     j["selected"] = name
-    j["needs_upscale"] = False
+    j["needs_upscale"] = bool(long_edge < UPSCALE_EDGE)
     j["status"] = "selected"
+    # P2 落盘：候选 + 最终选择（供以后用你的人工选片校匹配权重；维度分 scores 待 P2 填）
+    try:
+        plog = ROOT / "output" / "picks"; plog.mkdir(parents=True, exist_ok=True)
+        rec = {"no": a.no, "shot": j.get("shot"), "subjects": j.get("subjects"),
+               "scene": j.get("scene"), "attrs": j.get("attrs"),
+               "candidates": j.get("outputs", []), "picked": name, "scores": None}
+        with open(plog / f"{a.client}_picks.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
     if a.notes:
         j["qc_notes"] = (j["qc_notes"] + " | " if j["qc_notes"] else "") + a.notes
     save(a.client, d)
-    print(f"✅ {a.no} 本轮 QC 通过：{name}。该单立即结束，不再生成其他候选。")
+    ups = f"长边 {long_edge}px → 需 Topaz 放大" if j["needs_upscale"] else f"长边 {long_edge}px，达标"
+    print(f"✅ {a.no} 选定 {name}（{ups}）")
 
 
 def cmd_collect(a):
     d = load(a.client)
     dst = FINAL / a.client
     dst.mkdir(parents=True, exist_ok=True)
-    done = []
+    done, ups = [], []
     for j in d["jobs"]:
         if j["status"] != "selected":
             continue
@@ -374,9 +451,12 @@ def cmd_collect(a):
         shutil.copy2(src, dst / f"{j['no']}.png")
         j["status"] = "done"
         done.append(j["no"])
+        if j["needs_upscale"]:
+            ups.append(j["no"])
     save(a.client, d)
     print(f"✅ 归集 {len(done)} 张 → {dst}")
-    print("全部保留模型原生分辨率，不执行 Topaz、锐化或重采样。")
+    if ups:
+        print("需 Topaz 放大兜底（长边不足 ~2K）：", ", ".join(ups))
     print(r"拼套图样片：python make_grid.py ..\output\final\%s --nogap <左上> <右上> <左下> <右下>" % a.client)
 
 
@@ -401,6 +481,8 @@ def main() -> int:
                    "golden", "cool", "暖", "冷", "自然", "写实", "原色", "real"])
     p.add_argument("--no"); p.add_argument("--shot"); p.add_argument("--subjects", type=int, choices=[1, 2])
     p.add_argument("--scene"); p.add_argument("--candidates", type=int)
+    p.add_argument("--attrs", help="person_attrs JSON(看图判定)，如 '{\"facing\":\"left\",\"open_space\":\"right\",\"has_train\":true}'")
+    p = sub.add_parser("plan"); p.add_argument("client")
     p = sub.add_parser("prompt"); p.add_argument("client"); p.add_argument("--no")
     p = sub.add_parser("run"); p.add_argument("client"); p.add_argument("--no")
     p.add_argument("--max", type=int, default=1); p.add_argument("--send", action="store_true")
@@ -412,7 +494,7 @@ def main() -> int:
     p = sub.add_parser("status"); p.add_argument("client")
 
     a = ap.parse_args()
-    return {"init": cmd_init, "set": cmd_set, "prompt": cmd_prompt, "run": cmd_run,
+    return {"init": cmd_init, "set": cmd_set, "plan": cmd_plan, "prompt": cmd_prompt, "run": cmd_run,
             "qc": cmd_qc, "select": cmd_select, "collect": cmd_collect, "status": cmd_status}[a.cmd](a) or 0
 
 

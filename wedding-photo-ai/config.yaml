@@ -1,0 +1,11 @@
+# wedding-photo-ai 场景库配置（对齐《完整方案》库约定；少量可调项，勿过度）
+#
+# 共享素材库根：各机器盘符可能不同，二选一（环境变量 WBG_LIBRARY_ROOT 优先级最高）：
+#   ① UNC（最稳，多机一致，推荐）：'\\DESKTOP-66773HC\ai_work\library'
+#   ② 本机映射盘：'D:\ai_work\library'
+# 场景 plate 像素不再随 skill 走，统一从 <库根>\<theme> 按 catalog 的 source 字段读取。
+paths:
+  libraries: '\\DESKTOP-66773HC\ai_work\library'
+
+scenes:
+  theme: 步步生花素材-第二季   # bbsh 主题库 = 库根下子目录；catalog.json 的 source = 库内原始文件名

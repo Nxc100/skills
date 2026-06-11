@@ -4,7 +4,6 @@
 import base64
 import sys
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
 from playwright.sync_api import sync_playwright
 
 try:
@@ -23,14 +22,9 @@ def gen_src(page):
     for i in range(n - 1, -1, -1):
         s = loc.nth(i).get_attribute("src")
         alt = loc.nth(i).get_attribute("alt") or ""
-        if not s or s.startswith("data:") or "estuary" not in s:
+        if not s or s.startswith("data:") or "backend-api/estuary/content" not in s:
             continue
-        params = parse_qs(urlparse(s).query)
-        if (
-            params.get("p") == ["fsns"]
-            or alt.startswith("已生成图片")
-            or alt.lower().startswith("generated image")
-        ):
+        if alt.startswith("已生成图片"):
             return s
     return None
 
