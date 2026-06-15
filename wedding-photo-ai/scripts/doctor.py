@@ -55,25 +55,46 @@ def main() -> int:
         print(f"WARN CDP 9222: unavailable ({exc})")
         warnings.append("run scripts/start_edge.ps1 before generation")
 
+    # catalog + 共享库可达性 + plate 解析（场景素材已外置到共享库）
     try:
         sys.path.insert(0, str(ROOT / "scripts"))
-        from match_scene import SHOTS, TONES, load_catalog, prepare
+        import subprocess
 
-        scenes = load_catalog()
-        enabled = [scene for scene in scenes if scene.get("enabled", True) is not False]
-        disabled = [scene for scene in scenes if scene.get("enabled", True) is False]
-        print(f"OK catalog: {len(enabled)} enabled, {len(disabled)} disabled")
-        for shot in SHOTS:
-            for tone in TONES:
-                prepare(
-                    shot=shot,
-                    tone=tone,
-                    subjects=2,
-                    series="bbsh",
-                )
-        print("OK prompt assembly: all shot/tone combinations")
+        import scene_lib
+
+        cat = json.loads((ROOT / "scenes" / "catalog.json").read_text(encoding="utf-8"))
+        items = cat.get("scenes", cat if isinstance(cat, list) else [])
+        lib_root = scene_lib.library_root()
+        theme = scene_lib.theme()
+        theme_dir = Path(lib_root) / theme
+        lib_ok = theme_dir.is_dir()
+        print(f"{'OK' if lib_ok else 'FAIL'} 共享库: {theme_dir}")
+        if not lib_ok:
+            failures.append(f"共享素材库不可达: {theme_dir}（检查 UNC/共享盘/WBG_LIBRARY_ROOT）")
+
+        miss = [it.get("id") for it in items if not scene_lib.resolve_plate(it).exists()]
+        if miss:
+            print(f"FAIL plate 解析: {len(items) - len(miss)}/{len(items)} 命中，缺 {miss[:5]}{'…' if len(miss) > 5 else ''}")
+            failures.append(f"{len(miss)} 个场景 plate 在共享库解析不到")
+        else:
+            print(f"OK catalog: {len(items)} 个场景，plate 全部命中共享库")
+
+        # 提示词装配（用当前 match_scene CLI，避免依赖内部符号）
+        combos, asm_fail = [("full", "自然"), ("medium", "暖"), ("closeup", "冷")], []
+        for shot, key in combos:
+            r = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "match_scene.py"),
+                 "--ref", "--shot", shot, "--key", key, "--subjects", "2", "--series", "bbsh"],
+                capture_output=True, text=True)
+            if r.returncode != 0:
+                asm_fail.append(f"{shot}/{key}: {(r.stderr or '').strip()[:120]}")
+        if asm_fail:
+            print(f"FAIL 提示词装配: {asm_fail}")
+            failures.append("提示词装配失败: " + "; ".join(asm_fail))
+        else:
+            print(f"OK 提示词装配: {len(combos)} 组 shot/调 双图均通过")
     except Exception as exc:
-        print(f"FAIL catalog/template validation: {exc}")
+        print(f"FAIL catalog/库校验: {exc}")
         failures.append(str(exc))
 
     status = {

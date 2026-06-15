@@ -30,6 +30,7 @@ import json
 import shutil
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 import scene_lib  # 场景 plate 统一从共享素材库解析（外置，不随 skill 走）
@@ -52,7 +53,7 @@ TPL = ROOT / "templates" / "人物入景_通用块与模板.md"
 TPL_REF = ROOT / "templates" / "人物入景_双图暖金版.md"
 
 SHOT_SET = {"full", "medium", "close", "closeup"}
-DEF_CAND = {"full": 3, "medium": 3, "close": 3, "closeup": 4}  # closeup 脸漂最高发，默认多出 1 张
+DEF_CAND = {"full": 1, "medium": 1, "close": 1, "closeup": 1}  # 出一张合格即止：默认 1 张/次，不过则 run --more 迭代(上限由 SKILL 控)
 SCALE_LABEL = {"full": "全身70-85%", "medium": "腰胯上60-75%", "close": "胸以上", "closeup": "脸肩特写"}
 EXTS = {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".bmp"}
 UPSCALE_EDGE = 1900  # 长边低于此像素 → 标记需 Topaz 放大
@@ -143,12 +144,39 @@ def img_arg(j: dict) -> str:
     return person
 
 
+def plate_ok(j: dict) -> tuple[bool, str]:
+    """出图前校验：场景已选时 plate 必须能从共享库解析到真实文件。
+    外置后 plate 是 UNC 网络依赖；库不可达/缺失若不拦，会静默出单图、白烧共用额度、破双图铁律。"""
+    sid = j.get("scene")
+    if not sid:
+        return True, ""  # 无场景 = 不强制双图，放行
+    p = scene_lib.resolve_plate_by_id(sid)
+    if p is not None and p.exists():
+        return True, str(p)
+    return False, (f"场景 {sid} 的 plate 解析不到（共享库不可达或 catalog.source 缺失）：{p}\n"
+                   f"   先确认库可达：{scene_lib.library_root()}（UNC/共享盘/WBG_LIBRARY_ROOT）")
+
+
 # ---------- 子命令 ----------
 
 def cmd_init(a):
     src = ROOT / "input" / a.client
+    frm = getattr(a, "from_dir", None)
+    if frm:  # 批量：把指定文件夹下所有图片收进 input/<客户>/（保留原文件名=身份），再建单
+        fsrc = Path(frm)
+        if not fsrc.is_dir():
+            raise SystemExit(f"--from 不是文件夹：{fsrc}")
+        src.mkdir(parents=True, exist_ok=True)
+        n = 0
+        for f in sorted(fsrc.iterdir()):
+            if f.is_file() and f.suffix.lower() in EXTS:
+                dst = src / f.name
+                if not dst.exists():
+                    shutil.copy2(f, dst)
+                    n += 1
+        print(f"📥 从 {fsrc} 收入 {n} 张 → {src}")
     if not src.exists():
-        raise SystemExit(f"请先把这位客户的人物原片放到 {src}\\ 再 init")
+        raise SystemExit(f"请先把这位客户的人物原片放到 {src}\\ 再 init（或用 init <客户> --from <文件夹> 批量收入）")
     files = sorted([f for f in src.iterdir() if f.suffix.lower() in EXTS])
     if not files:
         raise SystemExit(f"{src}\\ 里没有图片（支持 {'/'.join(sorted(EXTS))}）")
@@ -165,11 +193,12 @@ def cmd_init(a):
         d["jobs"].append({
             "no": f"{i:02d}",
             "input": f"input/{a.client}/{f.name}",
+            "orig_name": f.stem,    # 原图名(去扩展)，成片规范命名用身份
             "subjects": None,       # 1|2，看图填
             "shot": None,           # full|medium|close|closeup，按《景别判定与QC手册》判
             "scene": None,          # catalog.json 的场景 id；不填则 prompt 时自动选景(排重)
             "scene_file": None,     # 自动/手动选景后记录的 plate 相对路径（双图上传用）
-            "candidates": None,     # 不填则按景别默认（closeup=4，其余 3）
+            "candidates": None,     # 不填则一次 1 张（出一张合格即止；不过 run --more 迭代）
             "prompt": None,
             "tpl_md5": None,
             "status": "pending",
@@ -179,6 +208,7 @@ def cmd_init(a):
             "qc_notes": "",
             "attrs": None,          # person_attrs(看图判定的人物侧维度)，set --attrs '{...}' 写
             "plan": None,           # plan 步写：选中场景+比例参数+低置信，排片速览的单一真源
+            "conversation_url": None,  # 本图专属对话(run 自动 --new 开+固化)
         })
     save(a.client, d)
     print(f"✅ 已建 manifest：{mpath(a.client)}（{len(files)} 单）")
@@ -327,54 +357,115 @@ def _run_once(cmd: list[str]) -> int:
     return subprocess.run(cmd).returncode
 
 
+def _cdp_convo_urls() -> set:
+    """从 CDP 列出当前所有 ChatGPT 对话页 /c/ URL（用于捕获 --new 后新开对话的地址）。"""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:9222/json/list", timeout=5) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        return {t.get("url", "") for t in data
+                if t.get("type") == "page" and "/c/" in (t.get("url") or "")}
+    except Exception:
+        return set()
+
+
+def _md5_file(p: Path) -> str:
+    return hashlib.md5(p.read_bytes()).hexdigest()
+
+
+def _gen_one(client: str, d: dict, j: dict, idx: int, jurl):
+    """出 1 张候选 c{idx}（本图专属对话）。返回 (name|None, jurl)。
+    含**内容哈希去重**：若与本单已有候选字节相同（如回退 grab_last 抓到上一张旧图），判"没真出"→丢弃。"""
+    name = f"{client}_{j['no']}_c{idx}.png"
+    base = str((ROOT / j["prompt"]).resolve())
+    cmd = [sys.executable, str(SCRIPTS / "run_one.py"), img_arg(j), base, name, "--send"]
+    before = set()
+    if jurl:
+        cmd += ["--url", jurl]                 # 复用本图已开的专属对话
+    else:
+        before = _cdp_convo_urls()
+        cmd += ["--new"]                       # 本图首张：新开专属对话
+    rc = _run_once(cmd)
+    if rc == 2:  # 发送被吞，未耗额度 → 免费重试一次
+        print("  exit 2：发送未确认提交，免费重试一次…")
+        rc = _run_once(cmd)
+    if rc == 1:  # 超时没抓到 → grab_last 补抓
+        print("  exit 1：轮询超时，grab_last 补抓…")
+        subprocess.run([sys.executable, str(SCRIPTS / "grab_last.py"), name])
+    if not jurl:  # 首张 --new 后捕获并固化本图对话 URL
+        newu = sorted(_cdp_convo_urls() - before)
+        if newu:
+            jurl = j["conversation_url"] = newu[-1]
+            save(client, d)
+            print(f"  本图专属对话已固化 → {jurl}")
+    f = GEN / name
+    if not f.exists():
+        print(f"  ❌ 候选 {idx} 未拿到文件（看 _debug 截图诊断）")
+        return None, jurl
+    h = _md5_file(f)
+    for prev in j.get("outputs", []):
+        pf = GEN / prev
+        if pf.exists() and _md5_file(pf) == h:
+            f.unlink(missing_ok=True)
+            print(f"  ⚠️ 候选 {idx} 与 {prev} 字节相同（疑似回退抓到旧图）→ 判未真出、丢弃")
+            return None, jurl
+    print(f"  ✅ 候选 {idx}：{name}")
+    return name, jurl
+
+
 def cmd_run(a):
     d = load(a.client)
-    url = d.get("conversation_url")
-    if a.send and not url:
-        raise SystemExit("manifest 还没固化对话 URL：先 set --url <该客户专属对话>（防串味/贴错）")
-    todo = pick_jobs(d, a.no, {"prompted"})[: max(1, a.max)]
-    if not todo:
-        print("没有可跑的单子（prompted）。先 prompt，或确认 --no。")
-        return
     if not a.send:
-        # 干跑：只对第一单填词截图、不发送、不耗额度、不改状态（铁律3 的"先验机制"习惯）
+        # 干跑：填词+双图上传、不发送、不耗额度（排障用）；留在当前对话即可
+        todo = pick_jobs(d, a.no, {"prompted"})
+        if not todo:
+            print("没有可跑的单子（prompted）。先 prompt，或确认 --no。")
+            return
         j = todo[0]
+        ok, msg = plate_ok(j)
+        if not ok:
+            raise SystemExit(f"❌ 单子 {j['no']}：{msg}")
         cmd = [sys.executable, str(SCRIPTS / "run_one.py"),
                img_arg(j), str((ROOT / j["prompt"]).resolve()),
                f"{a.client}_{j['no']}_dry.png"]
-        if url:
-            cmd += ["--url", url]
+        if j.get("conversation_url"):
+            cmd += ["--url", j["conversation_url"]]
         _run_once(cmd)
         print("（干跑完成：看 output\\_debug\\before_send.png 确认词已填。正式出图加 --send。）")
         return
+    # --more：给某图(awaiting_qc/qc_fail)在它自己的对话里补 1 张候选（自动迭代用）
+    more = getattr(a, "more", False)
+    if more:
+        if not a.no:
+            raise SystemExit("--more 需指定 --no NN（给某图补一张候选）")
+        todo = pick_jobs(d, a.no, {"awaiting_qc", "qc_fail", "prompted"})
+    else:
+        todo = pick_jobs(d, a.no, {"prompted"})[: max(1, a.max)]
+    if not todo:
+        print("没有可跑的单子。--more 需该图已出过(awaiting_qc/qc_fail)，普通 run 需 prompted。")
+        return
     for j in todo:
-        n = j.get("candidates") or DEF_CAND[j["shot"]]
-        print(f"=== 单子 {j['no']}（{j['shot']} / {j['scene']}）出 {n} 张候选 ===")
-        outs = []
-        for i in range(1, n + 1):
-            name = f"{a.client}_{j['no']}_c{i}.png"
-            cmd = [sys.executable, str(SCRIPTS / "run_one.py"),
-                   img_arg(j), str((ROOT / j["prompt"]).resolve()),
-                   name, "--send", "--url", url]
-            rc = _run_once(cmd)
-            if rc == 2:  # 发送被吞，未耗额度 → 免费重试一次（已知坑4）
-                print("  exit 2：发送未确认提交，免费重试一次…")
-                rc = _run_once(cmd)
-            if rc == 1:  # 超时没抓到 → 用 grab_last 补抓（已知坑/兜底）
-                print("  exit 1：轮询超时，grab_last 补抓…")
-                subprocess.run([sys.executable, str(SCRIPTS / "grab_last.py"), name])
-            if (GEN / name).exists():
+        ok, msg = plate_ok(j)
+        if not ok:
+            print(f"❌ 跳过单子 {j['no']}：{msg}")
+            print("   为防静默出单图/浪费共用额度，未发送。修好库可达后重跑。")
+            continue
+        jurl = j.get("conversation_url")
+        outs = list(j.get("outputs", []))         # --more 续接已有候选；普通 run 从空开始
+        start = len(outs) + 1
+        count = 1 if more else (j.get("candidates") or DEF_CAND[j["shot"]])
+        tag = "补出" if more else "出"
+        print(f"=== 单子 {j['no']}（{j['shot']} / {j['scene']}）{tag} {count} 张候选 — 本图专属对话(防串味) ===")
+        for k in range(count):
+            name, jurl = _gen_one(a.client, d, j, start + k, jurl)
+            if name:
                 outs.append(name)
-                print(f"  ✅ 候选 {i}/{n}：{name}")
-            else:
-                print(f"  ❌ 候选 {i}/{n} 未拿到文件（看 _debug 截图诊断）")
         j["outputs"] = outs
-        j["status"] = "awaiting_qc" if outs else "prompted"
+        j["status"] = "awaiting_qc" if outs else ("qc_fail" if more else "prompted")
         save(a.client, d)
         if outs:
-            print(f"→ 该单出完，请立即 QC（铁律2）：python c_batch.py qc {a.client} --no {j['no']}")
+            print(f"→ 出图完成，自动 QC（合格即 select+collect；不过则 run --more 再补，上限见 SKILL）：{a.client} --no {j['no']}")
         else:
-            print("→ 全部候选失败，状态留在 prompted，排障后重跑。")
+            print("→ 本次未拿到有效候选（失败或重复），排障后用 run --more 重试。")
 
 
 def cmd_qc(a):
@@ -436,9 +527,21 @@ def cmd_select(a):
     print(f"✅ {a.no} 选定 {name}（{ups}）")
 
 
+KEY_LABEL = {"natural": "自然", "warm": "暖", "overcast": "冷"}
+
+
+def _final_name(j: dict, d: dict) -> str:
+    """成片规范名：<原图名>__<素材库>__<色调>__final.png（带身份+场景库+色调）。"""
+    stem = j.get("orig_name") or Path(j["input"]).stem  # 原图名(去扩展)=身份；导入改名前的原名优先
+    lib = scene_lib.library_label() or (d.get("series") or "lib")
+    key = KEY_LABEL.get(d.get("key") or "natural", d.get("key") or "natural")
+    return f"{stem}__{lib}__{key}__final.png"
+
+
 def cmd_collect(a):
     d = load(a.client)
-    dst = FINAL / a.client
+    root = getattr(a, "outdir", None) or scene_lib.output_root()   # 成片落工作/配置输出根，不埋 skill 里
+    dst = Path(root) / d["client"]
     dst.mkdir(parents=True, exist_ok=True)
     done, ups = [], []
     for j in d["jobs"]:
@@ -448,21 +551,62 @@ def cmd_collect(a):
         if not src.exists():
             print(f"⚠️ {j['no']} 选片文件丢失：{src}")
             continue
-        shutil.copy2(src, dst / f"{j['no']}.png")
+        out = dst / _final_name(j, d)
+        if out.exists() and _md5_file(out) != _md5_file(src):   # 同名不同图 → 加序号防覆盖
+            i = 2
+            while (dst / f"{out.stem}_{i}{out.suffix}").exists():
+                i += 1
+            out = dst / f"{out.stem}_{i}{out.suffix}"
+        shutil.copy2(src, out)                                   # 原生像素，不放大
+        j["final"] = str(out)
         j["status"] = "done"
-        done.append(j["no"])
+        done.append(out.name)
         if j["needs_upscale"]:
             ups.append(j["no"])
     save(a.client, d)
-    print(f"✅ 归集 {len(done)} 张 → {dst}")
+    print(f"✅ 归集 {len(done)} 张成片 → {dst}")
+    for nm in done:
+        print(f"   {nm}")
     if ups:
         print("需 Topaz 放大兜底（长边不足 ~2K）：", ", ".join(ups))
-    print(r"拼套图样片：python make_grid.py ..\output\final\%s --nogap <左上> <右上> <左下> <右下>" % a.client)
+    print(f'拼套图样片：python make_grid.py "{dst}" --nogap <左上> <右上> <左下> <右下>')
+
+
+def cmd_add(a):
+    """把单张新原片作为新单 append 进既有 manifest（每图独立成单、独立对话）。
+    取代临时脚本：复制图进 input/<client>/NN.<ext> + 追加 job 骨架；可选直接带 shot/subjects/scene/attrs。"""
+    d = load(a.client)
+    src = Path(a.image)
+    if not src.exists():
+        raise SystemExit(f"找不到图片：{src}")
+    nos = [int(j["no"]) for j in d["jobs"] if str(j["no"]).isdigit()]
+    no = f"{(max(nos) + 1) if nos else 1:02d}"
+    dst_dir = ROOT / "input" / a.client
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / f"{no}{src.suffix.lower()}"
+    shutil.copy2(src, dst)
+    attrs = None
+    if a.attrs:
+        try:
+            attrs = json.loads(a.attrs)
+        except Exception as e:
+            raise SystemExit(f"--attrs 不是合法 JSON：{e}")
+    d["jobs"].append({
+        "no": no, "input": f"input/{a.client}/{dst.name}", "orig_name": src.stem,
+        "subjects": a.subjects, "shot": a.shot, "scene": a.scene,
+        "scene_file": None, "candidates": None, "prompt": None, "tpl_md5": None,
+        "status": "pending", "outputs": [], "selected": None, "needs_upscale": None,
+        "qc_notes": "", "attrs": attrs, "plan": None, "conversation_url": None,
+    })
+    save(a.client, d)
+    print(f"✅ 已加单 {no} ← {src.name}  shot={a.shot or '待set'} subjects={a.subjects or '待set'} scene={a.scene or '自动选'}")
+    print(f"   下一步：plan {a.client} → prompt {a.client} --no {no} → run {a.client} --no {no} --send")
 
 
 def cmd_status(a):
     d = load(a.client)
-    print(f"客户 {d['client']} | 基调 {d.get('key') or '未定'} | 对话 {'已固化' if d.get('conversation_url') else '未填'}")
+    convo = sum(1 for j in d["jobs"] if j.get("conversation_url"))
+    print(f"客户 {d['client']} | 基调 {d.get('key') or '未定'} | 对话=每图独立（已开 {convo}/{len(d['jobs'])}）")
     print(f"{'no':<4}{'shot':<9}{'scene':<16}{'status':<13}{'cand':<5}{'sel':<22}{'ups':<5}notes")
     for j in d["jobs"]:
         print(f"{j['no']:<4}{(j['shot'] or '-'):<9}{(j['scene'] or '-'):<16}{j['status']:<13}"
@@ -476,6 +620,10 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("init"); p.add_argument("client")
+    p.add_argument("--from", dest="from_dir", help="批量：把该文件夹下所有图片收进 input/<客户>/ 再建单")
+    p = sub.add_parser("add"); p.add_argument("client"); p.add_argument("--image", required=True, help="单张新原片路径")
+    p.add_argument("--shot"); p.add_argument("--subjects", type=int, choices=[1, 2])
+    p.add_argument("--scene"); p.add_argument("--attrs", help="person_attrs JSON")
     p = sub.add_parser("set"); p.add_argument("client")
     p.add_argument("--url"); p.add_argument("--series"); p.add_argument("--key", choices=["warm", "overcast", "natural",
                    "golden", "cool", "暖", "冷", "自然", "写实", "原色", "real"])
@@ -487,15 +635,18 @@ def main() -> int:
     p = sub.add_parser("run"); p.add_argument("client"); p.add_argument("--no")
     p.add_argument("--max", type=int, default=1); p.add_argument("--send", action="store_true")
     p.add_argument("--dry", action="store_true")
+    p.add_argument("--more", action="store_true", help="给某图(--no)在其专属对话里补1张候选(自动迭代用)")
     p = sub.add_parser("qc"); p.add_argument("client"); p.add_argument("--no", required=True)
     p = sub.add_parser("select"); p.add_argument("client"); p.add_argument("--no", required=True)
     p.add_argument("--pick", type=int); p.add_argument("--fail", action="store_true"); p.add_argument("--notes")
     p = sub.add_parser("collect"); p.add_argument("client")
+    p.add_argument("--outdir", help="成片输出根(覆盖 config paths.outputs / WBG_OUTPUT_ROOT)")
     p = sub.add_parser("status"); p.add_argument("client")
 
     a = ap.parse_args()
-    return {"init": cmd_init, "set": cmd_set, "plan": cmd_plan, "prompt": cmd_prompt, "run": cmd_run,
-            "qc": cmd_qc, "select": cmd_select, "collect": cmd_collect, "status": cmd_status}[a.cmd](a) or 0
+    return {"init": cmd_init, "add": cmd_add, "set": cmd_set, "plan": cmd_plan, "prompt": cmd_prompt,
+            "run": cmd_run, "qc": cmd_qc, "select": cmd_select, "collect": cmd_collect,
+            "status": cmd_status}[a.cmd](a) or 0
 
 
 if __name__ == "__main__":

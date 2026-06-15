@@ -39,6 +39,22 @@ def theme() -> str:
     return (_CFG.get("scenes") or {}).get("theme", "")
 
 
+def output_root() -> str:
+    """成片交付根：env WBG_OUTPUT_ROOT > config paths.outputs > 回退 skill 的 output/final。"""
+    return (os.environ.get("WBG_OUTPUT_ROOT")
+            or (_CFG.get("paths") or {}).get("outputs")
+            or str(ROOT / "output" / "final"))
+
+
+def library_label() -> str:
+    """素材库人类可读短名（命名用）：从 theme 去掉'素材…/-…'后缀，回退 theme。"""
+    t = theme() or ""
+    for sep in ("素材", "-"):
+        if sep in t:
+            return t.split(sep)[0] or t
+    return t
+
+
 def resolve_plate(entry: dict) -> Path:
     """场景条目 → plate 绝对路径：优先共享库 <root>/<theme>/<source>，回退本地 scenes/<file>。"""
     src = entry.get("source")

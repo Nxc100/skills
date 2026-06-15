@@ -6,6 +6,9 @@
 # 场景 plate 像素不再随 skill 走，统一从 <库根>\<theme> 按 catalog 的 source 字段读取。
 paths:
   libraries: '\\DESKTOP-66773HC\ai_work\library'
+  # 成片交付根（collect 把成片按 <原图名>__<素材库>__<色调>__final.png 命名落到 <outputs>\<客户>\）。
+  # env WBG_OUTPUT_ROOT 优先；collect --outdir 可临时覆盖。候选/中间图仍留 skill 的 output\generated\（草稿区）。
+  outputs: 'D:\xc_work\skill_auto\outputs'
 
 scenes:
   theme: 步步生花素材-第二季   # bbsh 主题库 = 库根下子目录；catalog.json 的 source = 库内原始文件名
