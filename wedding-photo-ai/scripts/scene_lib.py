@@ -40,10 +40,12 @@ def theme() -> str:
 
 
 def output_root() -> str:
-    """成片交付根：env WBG_OUTPUT_ROOT > config paths.outputs > 回退 skill 的 output/final。"""
+    """成片交付根：env WBG_OUTPUT_ROOT > config paths.outputs(非空) > 默认 <当前工作目录>/output。
+    优秀 skill 设计：安装目录只读，成片落用户工作目录、不埋进 skill。"""
+    cfg = (_CFG.get("paths") or {}).get("outputs")
     return (os.environ.get("WBG_OUTPUT_ROOT")
-            or (_CFG.get("paths") or {}).get("outputs")
-            or str(ROOT / "output" / "final"))
+            or (cfg if (cfg and str(cfg).strip()) else None)
+            or str(Path.cwd() / "output"))
 
 
 def library_label() -> str:

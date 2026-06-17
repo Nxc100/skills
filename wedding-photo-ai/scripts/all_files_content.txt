@@ -1,0 +1,2693 @@
+c_batch.py：
+r"""Workflow C·生产化批量层（c_batch）：manifest 状态机。
+把"逐张出图 + 逐张QC"做成可记账、可断点续跑的生产流程；出图仍走现有 run_one.py / grab_last.py（同一 Edge 通道），本脚本不直接碰浏览器。
+
+⛔ 产物落盘（优秀 skill 设计：安装目录只读，运行产物不落 skill）：
+  - 只读资产随 skill：scripts / templates / scenes / config（不写）。
+  - 中间产物（账本/原片副本/候选/QC/草稿/截图）→ 系统临时目录 <temp>/wedding-photo-ai/<客户>/（用完即弃；WBG_WORK_DIR 可覆盖）。
+  - 最终成片 → 用户工作目录 <output_root>/<客户>/（默认 <当前目录>/output；WBG_OUTPUT_ROOT/config paths.outputs/--outdir 可覆盖）。
+
+⛔ 纪律（与 SKILL.md 铁律对齐）：
+  - 不是盲跑批量：run 默认一次只处理 1 单（--max 1），出完该单必须 qc → select 才继续（铁律2）。
+  - 用户当次发话才出图：run 必须显式带 --send 才会真出图；不带 = 干跑校验机制（铁律3）。
+
+子命令：
+  init <client> [--from <文件夹>]                建 manifest（临时工作区）；--from 批量收入整文件夹、逐图建单
+  add  <client> --image <路径> [--shot/--subjects/--scene/--attrs]   给既有客户加单张
+  set  <client> [--url U] [--key natural|warm|overcast] [--series S] [--reuse relaxed|distinct]
+       [--no NN --shot S --subjects 1|2 --scene ID [--candidates N] [--attrs JSON]]
+                                                 写回客户级/单子级字段（看图判定后用它写，别手改 JSON；
+                                                 prompted/qc_fail 单改 shot/scene/subjects 自动作废回 pending）
+  plan <client>                                  排片速览：自动选景+把选中plate/比例参数写进每单 plan（单一真源）
+  prompt <client> [--no NN]                      对已填 shot 的单子（自动选景·最配优先+排重）装配提示词
+  run  <client> [--no NN] [--max 1] [--send] [--dry]
+                                                 逐单出候选（每图自动新开专属对话；exit2 免费重试、exit1 grab_last 补抓、
+                                                 候选 md5 查重防复述/陈图、exit3 硬错即停；--dry 强制干跑）
+  qc   <client> --no NN                          生成「原图+候选」对比拼图（临时工作区），按手册打分
+  select <client> --no NN (--pick N | --fail) [--notes "..."]
+                                                 记选片或判废；选片自动检测是否需 Topaz 放大
+  collect <client> [--outdir DIR]               已选片归集到 <工作目录>/output/<client>/，规范命名、原生像素
+  status <client>                                看全部单子状态
+
+状态流：pending → prompted → awaiting_qc → selected → done
+        （qc_fail 三条出路：① set 改 shot/scene/subjects → 自动回 pending 重排；
+          ② 直接 prompt 重装配（模板更新后用）；③ 直接 run 重出一轮候选）
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from pathlib import Path
+
+import scene_lib  # 场景 plate 共享库解析(UNC优先回退本地) + 成片外置交付根/库名
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+# ---- 只读资产（随 skill 走，永不写） ----
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "scripts"
+SCENES = ROOT / "scenes"
+CATALOG = ROOT / "scenes" / "catalog.json"
+TPL = ROOT / "templates" / "人物入景_通用块与模板.md"
+TPL_REF = ROOT / "templates" / "人物入景_双图暖金版.md"
+
+
+# ---- 运行产物（不落 skill） ----
+def work_dir(client: str) -> Path:
+    """每客户的临时工作区：<temp>/wedding-photo-ai/<客户>/（中间产物，用完即弃；WBG_WORK_DIR 可覆盖）。"""
+    base = os.environ.get("WBG_WORK_DIR") or str(Path(tempfile.gettempdir()) / "wedding-photo-ai")
+    return Path(base) / client
+
+
+def _wsub(client: str, name: str) -> Path:
+    p = work_dir(client) / name
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def gen_dir(client): return _wsub(client, "generated")
+def qc_dir(client): return _wsub(client, "qc")
+def prompts_dir(client): return _wsub(client, "prompts")
+def input_dir(client): return _wsub(client, "input")
+def debug_dir(client): return _wsub(client, "_debug")
+def picks_path(client): return work_dir(client) / "picks.jsonl"
+
+
+SHOT_SET = {"full", "medium", "close", "closeup"}
+DEF_CAND = {"full": 1, "medium": 1, "close": 1, "closeup": 1}  # 默认每单 1 张（删除"出满3候选挑一"）；要多张 set --candidates N
+SCALE_LABEL = {"full": "全身70-85%", "medium": "腰胯上60-75%", "close": "胸以上", "closeup": "脸肩特写"}
+EXTS = {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".bmp"}
+UPSCALE_EDGE = 1900  # 长边低于此像素 → 标记需 Topaz 放大
+
+# #2 复用即变构图：某场景被多单共用时，给"第2+次使用"的单追加此句（概念无关，不写死地貌词，守四轴解耦）
+VARIATION_TAG = "【同场景·换构图"
+VARIATION_SENTENCE = (
+    "【同场景·换构图（本张复用了同一参考场景）】本张与另外几张共用同一张图B参考场景，"
+    "请当作\"同一地点的不同取景\"来拍：换一个机位高度/取景角度/人物站位与画面比例"
+    "（取景更紧或更松、人物左右移位、前后景占比不同、视角偏侧），"
+    "使背景构图与共用此场景的其他张明显不同、不雷同复制；但场景本身的真实地貌与光线基调保持一致。"
+)
+
+
+def mpath(client: str) -> Path:
+    return work_dir(client) / "manifest.json"
+
+
+def load(client: str) -> dict:
+    p = mpath(client)
+    if not p.exists():
+        raise SystemExit(f"找不到 {p}，先跑 init {client}")
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def save(client: str, d: dict) -> None:
+    p = mpath(client)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _empty_manifest(client: str) -> dict:
+    """全新 manifest 骨架（init 建账、add 在无账时自动建账共用，保证字段一致）。"""
+    return {
+        "client": client,
+        "conversation_url": None,   # 兼容字段；每图专属对话在 run 时自动开+固化进各单
+        "key": "natural",           # 默认自然写实(忠实贴合plate)；set --key 自然|暖|冷 可改（全册统一一种）
+        "series": None,             # set --series 填（全册锁一个场景概念池，如 bbsh；不填=用全部场景）
+        "reuse_policy": "relaxed",  # 选景复用策略(默认 relaxed)
+        "jobs": [],
+    }
+
+
+def _job_skeleton(no: str, fname: str, stem: str) -> dict:
+    """单子骨架（init/add 共用，字段一致）。"""
+    return {
+        "no": no, "input": f"input/{fname}", "orig_name": stem,
+        "subjects": None, "shot": None, "scene": None, "scene_file": None,
+        "candidates": None, "prompt": None, "tpl_md5": None, "status": "pending",
+        "outputs": [], "selected": None, "needs_upscale": None, "qc_notes": "",
+        "attrs": None, "plan": None, "conversation_url": None, "final": None,
+    }
+
+
+def _load_attrs(a):
+    """解析 person_attrs：优先 --attrs-file（避开 PS5.1 单引号吞 JSON 引号的陷阱），回退 --attrs 内联。
+    返回 dict 或 None（都没给）。非法 JSON 直接停。"""
+    af = getattr(a, "attrs_file", None)
+    if af:
+        p = Path(af)
+        if not p.exists():
+            raise SystemExit(f"--attrs-file 找不到：{p}")
+        raw = p.read_text(encoding="utf-8")
+    else:
+        raw = getattr(a, "attrs", None)
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except Exception as e:
+        raise SystemExit(f"attrs 不是合法 JSON：{e}（PS5.1 下别用 --attrs '{{...}}'，改 --attrs-file <json路径>）")
+
+
+def pick_jobs(d: dict, no: str | None, statuses: set[str]) -> list[dict]:
+    out = []
+    for j in d["jobs"]:
+        if no and j["no"] != no:
+            continue
+        if j["status"] in statuses:
+            out.append(j)
+    return out
+
+
+def tpl_md5() -> str:
+    """只哈希生产路径真正使用的双图模板（TPL_REF）。
+    文字版 TPL 已不在 c_batch 流程内（prompt 一律 --ref 装配），纳入哈希会让改动死模板虚报'旧模板装配'。"""
+    h = hashlib.md5()
+    try:
+        h.update(TPL_REF.read_bytes())
+    except Exception:
+        pass
+    return h.hexdigest()[:8]
+
+
+def scene_file(scene_id: str) -> str:
+    """从 catalog 取场景 id 对应的 plate 文件名（双图上传用）。"""
+    try:
+        data = json.loads(CATALOG.read_text(encoding="utf-8"))
+        for s in data.get("scenes", []):
+            if s.get("id") == scene_id:
+                return s.get("file", scene_id + ".jpg")
+    except Exception:
+        pass
+    return scene_id + ".jpg"
+
+
+_RANK_CACHE: dict[tuple[str, str | None], list[str]] = {}
+
+# 景别层级（与 match_scene 同一规则）：全身>中景>近景>特写；宽图可借给窄景别，窄图不能撑宽景别。
+SHOT_ORDER = {"full": 0, "medium": 1, "close": 2, "closeup": 3}
+
+
+def can_serve(entry: dict, shot: str) -> bool:
+    """plate 能否服务 shot：支持的最宽景别 ≤ 请求景别（宽→窄可借，窄→宽不行）。"""
+    idxs = [SHOT_ORDER[f] for f in (entry or {}).get("fits_shot", []) if f in SHOT_ORDER]
+    return (min(idxs) if idxs else 99) <= SHOT_ORDER.get(shot, 99)
+
+
+def rank_candidates(shot: str, series: str | None = None) -> list[str]:
+    """调 match_scene --rank-only 拿该景别的排序候选 id（供自动选景排重）；可按 series 限定概念池。"""
+    key = (shot, series)
+    if key not in _RANK_CACHE:
+        cmd = [sys.executable, str(SCRIPTS / "match_scene.py"),
+               "--rank-only", "--shot", shot, "--catalog", str(CATALOG)]
+        if series:
+            cmd += ["--series", series]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        _RANK_CACHE[key] = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+    return _RANK_CACHE[key]
+
+
+def attr_score(attrs: dict | None, plate: dict, shot: str | None = None) -> int:
+    """person_attrs ↔ plate 标签契合度（手册§八「最配优先」）：分越高越配。
+    ⚠️ 景别感知：拖尾只在 full 可见（medium/close/closeup 脚不入镜、根本看不到拖尾），
+    故 has_train 仅在 shot=full 时计分——否则它（权重最高 ±2）会把"支持拖尾"的花径全身图
+    顶进窄景别，出现 SKILL 明令禁止的"medium 套 path（花径浮腰后）"。"""
+    if not attrs or not plate:
+        return 0
+    s = 0
+    if attrs.get("has_train") is True and shot == "full":
+        s += 2 if plate.get("supports_train") else -2
+    osp, ld = attrs.get("open_space"), plate.get("lead_dir")
+    if osp in ("left", "right"):
+        if ld == osp:
+            s += 2
+        elif ld == "center":
+            s += 1
+        elif ld in ("left", "right"):
+            s -= 1
+    if attrs.get("view_angle") and plate.get("view_angle") == attrs["view_angle"]:
+        s += 1
+    if attrs.get("mood") and plate.get("mood") == attrs["mood"]:
+        s += 1
+    return s
+
+
+def auto_pick_scene(d: dict, j: dict, cat: dict) -> tuple[str | None, str]:
+    """自动选景（手册§八）：原生景别优先 → 最配优先(attr_score) → 排重 → 目录序兜底。
+    reuse_policy='distinct'：没用过 > 跨景别复用 > 同景别复用。
+    reuse_policy='relaxed'(默认)：跨景别复用同一场景视为与没用过同等可接受（只避免同景别重复）。
+    返回 (场景id|None, 选择原因)。"""
+    cands = rank_candidates(j["shot"], d.get("series"))
+    if not cands:
+        return None, "无候选"
+    relaxed = d.get("reuse_policy") == "relaxed"
+    used: dict[str, set] = {}
+    for x in d["jobs"]:
+        if x.get("scene") and x["no"] != j["no"]:
+            used.setdefault(x["scene"], set()).add(x.get("shot"))
+    base = {c: i for i, c in enumerate(cands)}
+
+    def native(c: str) -> int:
+        # 原生景别(fits_shot 含该 shot)=0 排前、借来的宽图=1 排后；提为**最高排序键**：
+        # 借来的宽图绝不该仅凭某个属性分(如 has_train)就被顶到原生窄图之前（那会 medium 套 path）。
+        return 0 if j["shot"] in (cat.get(c, {}).get("fits_shot") or []) else 1
+
+    def reuse_tier(c: str) -> int:
+        if c not in used:
+            return 0
+        if j["shot"] not in used[c]:
+            return 0 if relaxed else 1
+        return 2
+
+    ordered = sorted(cands, key=lambda c: (native(c), -attr_score(j.get("attrs"), cat.get(c, {}), j["shot"]),
+                                           reuse_tier(c), base[c]))
+    pick = ordered[0]
+    if pick not in used:
+        why = "排重·未用过"
+    elif j["shot"] not in used[pick]:
+        why = "复用·跨景别(relaxed允许)" if relaxed else "复用·已换景别"
+    else:
+        why = "⚠️候选耗尽·同景别复用，成册请隔开"
+    if native(pick):
+        why += "·借宽图"
+    if j.get("attrs"):
+        why += f"·契合分{attr_score(j.get('attrs'), cat.get(pick, {}), j['shot'])}"
+    return pick, why
+
+
+def _md5_file(p: Path) -> str:
+    h = hashlib.md5()
+    h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def load_catalog() -> dict:
+    """读 catalog → {id: 条目}，给 plan 取 plate 的 figure_anchor/view_angle/lead_dir。"""
+    try:
+        data = json.loads(CATALOG.read_text(encoding="utf-8"))
+        return {s["id"]: s for s in data.get("scenes", [])}
+    except Exception:
+        return {}
+
+
+def _resolve_plate(j: dict):
+    """该单的 plate 绝对路径：优先按场景 id 从共享库解析(UNC·机器无关)，回退本地 skill/scenes/<file>。"""
+    plate = None
+    if j.get("scene"):
+        plate = scene_lib.resolve_plate_by_id(j["scene"])  # 共享库优先
+    if (plate is None or not plate.exists()) and j.get("scene_file"):
+        cand = (ROOT / j["scene_file"]).resolve()           # 本地回退（scene_file 是 skill 内只读资产）
+        if cand.exists():
+            plate = cand
+    return plate
+
+
+def img_arg(client: str, j: dict) -> str:
+    """双图上传参数：人物原片[,场景plate]（逗号分隔，run_one 支持多图）。
+    人物原片在临时工作区；plate 共享库优先、回退本地。任一文件缺失直接停：缺图出图必废+白耗额度。"""
+    person = (work_dir(client) / j["input"]).resolve()
+    if not person.exists():
+        raise SystemExit(f"人物原片缺失：{person}（临时工作区被清了？重新 init/add 收入原片再 run）")
+    if j.get("scene") or j.get("scene_file"):
+        plate = _resolve_plate(j)
+        if plate is None or not plate.exists():
+            raise SystemExit(f"场景 plate 缺失：scene={j.get('scene')} / {j.get('scene_file')}\n"
+                             f"  共享库不可达且本地无回退。提示词按双图装配，缺 plate 出图必废——"
+                             f"确认库可达（{scene_lib.library_root()}）或恢复本地 scenes/ 文件，或重新 prompt 换场景。")
+        return f"{person},{plate}"
+    return str(person)
+
+
+def plate_ok(j: dict) -> tuple[bool, str]:
+    """出图前校验：已选场景的 plate 必须能解析到真实文件（共享库或本地回退）。
+    外置后 plate 是网络依赖；不拦会静默出'只有人物'的单图、白烧共用额度、破双图铁律。"""
+    if not j.get("scene") and not j.get("scene_file"):
+        return True, ""
+    p = _resolve_plate(j)
+    if p is not None and p.exists():
+        return True, str(p)
+    return False, (f"场景 {j.get('scene') or j.get('scene_file')} 的 plate 解析不到（共享库不可达且本地无回退）。\n"
+                   f"   先确认库可达：{scene_lib.library_root()}（UNC/共享盘/WBG_LIBRARY_ROOT）或恢复本地 scenes/ 文件")
+
+
+# ---------- 子命令 ----------
+
+def cmd_init(a):
+    src = input_dir(a.client)  # 临时工作区 input/（不落 skill）
+    frm = getattr(a, "from_dir", None)
+    if frm:  # 收入图源：可为**单张图**(单图入口)或整文件夹(批量)，保留原文件名=身份，再逐图建单
+        fsrc = Path(frm)
+        if fsrc.is_file():
+            if fsrc.suffix.lower() not in EXTS:
+                raise SystemExit(f"--from 文件不是支持的图片：{fsrc}（{sorted(EXTS)}）")
+            picks = [fsrc]
+        elif fsrc.is_dir():
+            picks = [f for f in sorted(fsrc.iterdir()) if f.is_file() and f.suffix.lower() in EXTS]
+        else:
+            raise SystemExit(f"--from 路径不存在：{fsrc}")
+        n = 0
+        for f in picks:
+            dst = src / f.name
+            if not dst.exists():
+                shutil.copy2(f, dst)
+                n += 1
+        print(f"📥 从 {fsrc} 收入 {n} 张 → {src}")
+    files = sorted([f for f in src.iterdir() if f.suffix.lower() in EXTS])
+    if not files:
+        raise SystemExit(f"没有可建单的原片。用 init {a.client} --from <文件夹> 批量收入，或建单后 add {a.client} --image <图>。")
+    bad = [f.name for f in files if "," in f.name]
+    if bad:
+        raise SystemExit("以下文件名含逗号，会破坏双图上传参数（run_one 用逗号分隔多图），请改名后重新 init：\n  "
+                         + "\n  ".join(bad))
+    if mpath(a.client).exists():
+        raise SystemExit(f"{mpath(a.client)} 已存在，不覆盖。要重建请先手动删除该文件（或整个临时工作区 {work_dir(a.client)}）。")
+    d = _empty_manifest(a.client)
+    for i, f in enumerate(files, 1):
+        d["jobs"].append(_job_skeleton(f"{i:02d}", f.name, f.stem))
+    save(a.client, d)
+    print(f"✅ 已建 manifest：{mpath(a.client)}（{len(files)} 单）")
+    print(f"   中间产物落临时工作区：{work_dir(a.client)}（用完即弃）；成片将落 <工作目录>/output/{a.client}/")
+    print("下一步（按顺序）：")
+    print(f"  1) python c_batch.py set {a.client} --series bbsh   （色调默认 natural；要暖/冷加 --key 暖|冷）")
+    print(f"     python c_batch.py set {a.client} --no 01 --shot full --subjects 2   （--scene 可选，不填=自动选景）")
+    print(f"  2) python c_batch.py prompt {a.client}   （自动选景+双图装配）")
+    print(f"  3) python c_batch.py run {a.client} --send   （默认一次 1 单，出完立即 qc）")
+
+
+def cmd_add(a):
+    """把单张新原片作为新单 append 进 manifest（每图独立成单、独立对话）。
+    无 manifest 时自动建账（全新客户+单图也能直接 add，不必先 init）；可选带 shot/subjects/scene/attrs。"""
+    if mpath(a.client).exists():
+        d = load(a.client)
+    else:
+        d = _empty_manifest(a.client)   # 全新客户+单图：自动建账，消除"文档说先 init、init 又要先有图"的入口错位
+        print(f"（{a.client} 无 manifest，自动建账：{mpath(a.client)}）")
+    src = Path(a.image)
+    if not src.exists():
+        raise SystemExit(f"找不到图片：{src}")
+    if "," in src.name:
+        raise SystemExit(f"文件名含逗号会破坏双图上传参数，请改名后再 add：{src.name}")
+    nos = [int(j["no"]) for j in d["jobs"] if str(j["no"]).isdigit()]
+    no = f"{(max(nos) + 1) if nos else 1:02d}"
+    dst = input_dir(a.client) / src.name
+    if dst.exists():
+        raise SystemExit(f"工作区 input 里已有同名文件：{dst}（换名或先处理旧单）")
+    shutil.copy2(src, dst)
+    attrs = _load_attrs(a)
+    job = _job_skeleton(no, dst.name, src.stem)
+    job.update({"subjects": a.subjects, "shot": a.shot, "scene": a.scene, "attrs": attrs})
+    if a.scene:
+        cat = load_catalog()
+        if cat and a.scene not in cat:
+            raise SystemExit(f"catalog 里没有场景 id={a.scene}")
+        ent = cat.get(a.scene, {})
+        job["scene_file"] = f"scenes/{ent.get('file', a.scene + '.jpg')}"
+    d["jobs"].append(job)
+    save(a.client, d)
+    print(f"✅ 已加单 {no} ← {src.name}  shot={a.shot or '待set'} subjects={a.subjects or '待set'} scene={a.scene or '自动选'}")
+    print(f"   下一步：plan {a.client} → prompt {a.client} --no {no} → run {a.client} --no {no} --send")
+
+
+def cmd_set(a):
+    d = load(a.client)
+    changed = False
+    if a.url:
+        d["conversation_url"] = a.url
+        changed = True
+    if a.key:
+        new_key = {"golden": "warm", "暖": "warm", "cool": "overcast", "冷": "overcast",
+                   "自然": "natural", "写实": "natural", "原色": "natural", "real": "natural"}.get(a.key, a.key)
+        # 消歧（别名脚坑）：用户口中的"冷调/自然"多指 natural(忠实贴合plate)，不是 overcast(蓝冷调日光)。
+        if a.key in ("冷", "cool") or new_key == "overcast":
+            print("ℹ️ --key=overcast＝清冷蓝调自然日光（白平衡压到微冷 6000-6500K）。"
+                  "若你想要的是『忠实贴合plate本身真实色调、消除人景色差』的自然写实，请改用 --key natural。")
+        if new_key != d.get("key"):
+            stale = [j["no"] for j in d["jobs"] if j["status"] == "prompted"]
+            if stale:
+                print(f"⚠️ 基调改为 {new_key}：单子 {','.join(stale)} 的提示词是旧基调装配的，请重新 prompt"
+                      "（全册基调应一次定死，别中途换）")
+        d["key"] = new_key
+        changed = True
+    if a.series:
+        if a.series != d.get("series"):
+            stale = [j["no"] for j in d["jobs"] if j["status"] == "prompted"]
+            if stale:
+                print(f"⚠️ 概念池改为 {a.series}：单子 {','.join(stale)} 已按旧池选景装配，请检查 scene 或重新 prompt")
+        d["series"] = a.series
+        changed = True
+    if a.reuse:
+        d["reuse_policy"] = a.reuse
+        changed = True
+        print("✅ 选景复用策略 = " + a.reuse +
+              ("（允许跨景别复用同一场景；复用的单 prompt 时自动加'换构图'句）" if a.reuse == "relaxed"
+               else "（尽量不重样）"))
+        print("  注：已选景的单不会自动改场景；要让其按新策略重选，set 改 shot 或清 scene 后重新 prompt。")
+    if a.no:
+        job = next((j for j in d["jobs"] if j["no"] == a.no), None)
+        if not job:
+            raise SystemExit(f"没有单子 no={a.no}")
+        plan_change = ((a.shot and a.shot != job["shot"])
+                       or (a.scene and a.scene != job["scene"])
+                       or (a.subjects and a.subjects != job["subjects"]))
+        if plan_change and job["status"] in {"awaiting_qc", "selected", "done"}:
+            raise SystemExit(f"单子 {a.no} 状态={job['status']}：已出候选/已选片，不允许直接改 shot/scene/subjects。\n"
+                             f"  要改打法先判废：python c_batch.py select {a.client} --no {a.no} --fail --notes \"原因\"")
+        if a.shot:
+            if a.shot not in SHOT_SET:
+                raise SystemExit(f"--shot 必须是 {sorted(SHOT_SET)}")
+            job["shot"] = a.shot
+            changed = True
+        if a.subjects:
+            job["subjects"] = a.subjects
+            changed = True
+        if a.scene:
+            cat = load_catalog()
+            if cat and a.scene not in cat:
+                raise SystemExit(f"catalog 里没有场景 id={a.scene}（查 scenes\\catalog.json，或先扩库）")
+            if not cat:
+                print("⚠️ catalog.json 读不到，跳过场景校验")
+            entry = cat.get(a.scene, {})
+            plate = SCENES / entry.get("file", a.scene + ".jpg")
+            if not plate.exists() and not scene_lib.resolve_plate_by_id(a.scene):
+                print(f"⚠️ plate 解析不到（本地 {plate} 无、共享库也没命中），run 前请恢复或确认库可达。")
+            chk_shot = a.shot or job["shot"]
+            if chk_shot and entry and not can_serve(entry, chk_shot):
+                print(f"⚠️ 场景 {a.scene} 偏窄（fits_shot={entry.get('fits_shot')}），可能撑不起更宽的 {chk_shot}"
+                      "（景深易塌/穿帮，自检留意）")
+            dup = [j2["no"] for j2 in d["jobs"] if j2["scene"] == a.scene and j2["no"] != a.no]
+            if dup:
+                print(f"⚠️ 场景 {a.scene} 已被单子 {','.join(dup)} 占用（排片规则：复用须换景别、成册隔开）")
+            job["scene"] = a.scene
+            if entry:
+                job["scene_file"] = f"scenes/{entry.get('file', a.scene + '.jpg')}"
+            changed = True
+        if a.candidates:
+            job["candidates"] = a.candidates
+            changed = True
+        _av = _load_attrs(a)
+        if _av is not None:
+            job["attrs"] = _av
+            changed = True
+        if plan_change and job["status"] in {"prompted", "qc_fail"}:
+            old = job["status"]
+            job["status"] = "pending"
+            job["prompt"], job["tpl_md5"] = None, None
+            job["outputs"], job["selected"], job["needs_upscale"] = [], None, None
+            if a.shot and job["scene"] and not a.scene:
+                ent = load_catalog().get(job["scene"], {})
+                if ent and not can_serve(ent, a.shot):
+                    print(f"  场景 {job['scene']} 偏窄、撑不起更宽的 {a.shot}，已清空待自动重选")
+                    job["scene"], job["scene_file"] = None, None
+            print(f"单子 {a.no}：{old} → pending（旧提示词/候选记录已作废，重新 prompt 即可）")
+    if not changed:
+        print("没有要写的字段。用 --url/--key/--series/--reuse 或 --no + --shot/--subjects/--scene/--candidates/--attrs")
+    else:
+        save(a.client, d)
+        print("✅ 已写回 manifest")
+
+
+def cmd_prompt(a):
+    d = load(a.client)
+    if not d.get("key"):
+        raise SystemExit("manifest 还没定全册基调：先 set --key natural|warm|overcast（默认 natural，全册统一一种）")
+    todo = pick_jobs(d, a.no, {"pending", "qc_fail"})
+    if not todo:
+        print("没有待装配的单子（pending/qc_fail）。")
+        return
+    h = tpl_md5()
+    cat = load_catalog()
+    for j in todo:
+        if not j["shot"]:
+            print(f"跳过 {j['no']}：shot 未填（先 set --shot）")
+            continue
+        if not j["scene"]:
+            pick, why = auto_pick_scene(d, j, cat)
+            if not pick:
+                print(f"跳过 {j['no']}：catalog 里没有适配 {j['shot']} 的场景")
+                continue
+            j["scene"] = pick
+            print(f"  自动选景 {j['no']} → {pick}（{why}）")
+        subj = j.get("subjects") or 2
+        if not j.get("subjects"):
+            print(f"  ⚠️ {j['no']} 未填 subjects，默认按双人(2)装配；单人请先 set --subjects 1 再 prompt")
+        outp = prompts_dir(a.client) / f"{a.client}_{j['no']}.md"
+        cmd = [sys.executable, str(SCRIPTS / "match_scene.py"),
+               "--ref", "--shot", j["shot"], "--key", d["key"],
+               "--subjects", str(subj), "--scene", j["scene"], "--out", str(outp)]
+        r = subprocess.run(cmd)
+        if r.returncode != 0:
+            print(f"❌ {j['no']} 装配失败（看上方 match_scene 报错）")
+            continue
+        j["prompt"] = f"prompts/{a.client}_{j['no']}.md"   # 相对临时工作区
+        j["scene_file"] = f"scenes/{scene_file(j['scene'])}"
+        j["tpl_md5"] = h
+        if j["status"] == "qc_fail":
+            j["outputs"], j["selected"], j["needs_upscale"] = [], None, None
+        j["status"] = "prompted"
+        print(f"✅ {j['no']} 双图提示词就绪 → {outp.name}  场景={j['scene']}→{j['scene_file']}  (tpl_md5={h})")
+    # #2 复用即变构图：某场景被多单共用 → 给"第2+次使用"的单尾部追加换构图句（幂等）。
+    scene_order: dict[str, list[str]] = {}
+    for x in sorted(d["jobs"], key=lambda y: y["no"]):
+        if x.get("scene"):
+            scene_order.setdefault(x["scene"], []).append(x["no"])
+    appended = []
+    for j in todo:
+        if j.get("status") != "prompted" or not j.get("prompt") or not j.get("scene"):
+            continue
+        order = scene_order.get(j["scene"], [])
+        if j["no"] in order and order.index(j["no"]) >= 1:
+            pf = work_dir(a.client) / j["prompt"]
+            txt = pf.read_text(encoding="utf-8")
+            if VARIATION_TAG not in txt:
+                pf.write_text(txt.rstrip("\n") + "\n\n" + VARIATION_SENTENCE + "\n", encoding="utf-8")
+                appended.append(j["no"])
+    if appended:
+        print(f"  #2 复用即变构图：单 {','.join(appended)} 与他单共用场景，已追加'换构图'句（同地点不同取景）。")
+    save(a.client, d)
+
+
+def cmd_plan(a):
+    """排片速览：逐单(自动)选景、把 选中plate+比例参数+低置信 写进每单 plan 字段(单一真源)，并渲染成表。"""
+    d = load(a.client)
+    cat = load_catalog()
+    rows = []
+    for j in d["jobs"]:
+        if not j["shot"]:
+            continue
+        if not j["scene"]:
+            pick, _why = auto_pick_scene(d, j, cat)
+            if pick:
+                j["scene"] = pick
+                j["scene_file"] = f"scenes/{scene_file(pick)}"
+        plate = cat.get(j["scene"] or "", {})
+        fa = plate.get("figure_anchor") or {}
+        conf = (j.get("attrs") or {}).get("confidence") or {}
+        low = [k for k, v in conf.items() if v == "low"]
+        j["plan"] = {
+            "scene": j["scene"], "scene_file": j.get("scene_file"),
+            "view_angle": plate.get("view_angle"), "lead_dir": plate.get("lead_dir"),
+            "max_shot": fa.get("max_shot"), "scale": SCALE_LABEL.get(j["shot"]),
+            "subjects": j.get("subjects"), "low_conf": low,
+            "backdrop": plate.get("backdrop"),   # 背景类型(open/hills/none)：供整册背景一致性过目
+        }
+        rows.append(j)
+    save(a.client, d)
+    print(f"客户 {d['client']} | 概念 {d.get('series') or '未定'} | 基调 {d.get('key') or '默认natural'} | 共 {len(rows)} 单")
+    print(f"{'no':<4}{'shot':<8}{'subj':<5}{'scene':<18}{'机位':<6}{'走向':<7}{'背景':<7}{'占比':<13}{'低置信'}")
+    for j in rows:
+        p = j["plan"]
+        print(f"{j['no']:<4}{(j['shot'] or '-'):<8}{str(p['subjects'] or '-'):<5}{(p['scene'] or '-'):<18}"
+              f"{(p['view_angle'] or '-'):<6}{(p['lead_dir'] or '-'):<7}{(p.get('backdrop') or '-'):<7}"
+              f"{(p['scale'] or '-'):<13}{(','.join(p['low_conf']) if p['low_conf'] else '-')}")
+    bks = [j["plan"].get("backdrop") for j in rows if j["plan"].get("backdrop")]
+    if len(set(bks)) > 1:
+        from collections import Counter
+        print("⚠️ 整册背景不一致：" + "、".join(f"{k}×{v}" for k, v in Counter(bks).items())
+              + "（'像同一次拍摄'靠背景一致；open/hills/none 混排会像换了外景地——过目时统一或隔开）")
+    print("\n排片速览=manifest 的 plan 字段(单一真源)。要改某单：set --no NN --scene/--shot/--subjects/--attrs 后再 plan 刷新；满意后 prompt → run。")
+
+
+def _run_once(cmd: list[str]) -> int:
+    print("  $", " ".join(cmd[1:]))
+    return subprocess.run(cmd).returncode
+
+
+def _cdp_convo_urls() -> set:
+    """从 CDP 列出当前所有 ChatGPT 对话页 /c/ URL（用于捕获 --new 后新开对话的地址）。"""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:9222/json/list", timeout=5) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        return {t.get("url", "") for t in data
+                if t.get("type") == "page" and "/c/" in (t.get("url") or "")}
+    except Exception:
+        return set()
+
+
+def cmd_run(a):
+    d = load(a.client)
+    if a.dry:
+        a.send = False  # --dry 永远干跑，即使误带了 --send
+    todo = pick_jobs(d, a.no, {"prompted", "qc_fail"})[: max(1, a.max)]
+    if not todo:
+        print("没有可跑的单子（prompted/qc_fail）。先 prompt，或确认 --no。")
+        return
+    os.environ["WBG_DEBUG_DIR"] = str(debug_dir(a.client))  # run_one 截图落临时工作区，不污染 skill
+    gen = gen_dir(a.client)
+    wd = work_dir(a.client)
+    h = tpl_md5()
+    if not a.send:
+        # 干跑：只对第一单填词截图、不发送、不耗额度、不改状态
+        j = next((x for x in todo if x.get("prompt") and (wd / x["prompt"]).exists()), None)
+        if not j:
+            print("没有带可用提示词的单子（先 prompt）。")
+            return
+        ok, msg = plate_ok(j)
+        if not ok:
+            raise SystemExit(f"❌ 单子 {j['no']}：{msg}")
+        cmd = [sys.executable, str(SCRIPTS / "run_one.py"),
+               img_arg(a.client, j), str((wd / j["prompt"]).resolve()),
+               str(gen / f"{a.client}_{j['no']}_dry.png")]
+        if j.get("conversation_url"):
+            cmd += ["--url", j["conversation_url"]]
+        _run_once(cmd)
+        print(f"（干跑完成：看 {debug_dir(a.client)}\\before_send.png 确认词已填。正式出图加 --send。）")
+        return
+    hard_fail = False
+    for j in todo:
+        if not j.get("prompt") or not (wd / j["prompt"]).exists():
+            print(f"跳过 {j['no']}：提示词文件缺失（重新 prompt）")
+            continue
+        ok, msg = plate_ok(j)
+        if not ok:
+            print(f"❌ 跳过单子 {j['no']}：{msg}\n   为防静默出单图/浪费共用额度，未发送。修好库可达或恢复文件后重跑。")
+            continue
+        if j.get("tpl_md5") and j["tpl_md5"] != h:
+            print(f"⚠️ {j['no']} 的提示词是旧模板装配的（{j['tpl_md5']} ≠ 当前 {h}），建议先重新 prompt 再出图")
+        n = j.get("candidates") or DEF_CAND[j["shot"]]
+        jurl = j.get("conversation_url")
+        print(f"=== 单子 {j['no']}（{j['shot']} / {j['scene']}）出 {n} 张候选 — 本图专属对话(防串味) ===")
+        # 查重底：上传素材（人物/plate）的 md5 也算"已见"，防补抓误抓素材图
+        seen: dict[str, str] = {}
+        for part in img_arg(a.client, j).split(","):
+            try:
+                seen[_md5_file(Path(part))] = "上传素材(人物原片/plate)"
+            except Exception:
+                pass
+        outs = []
+        for i in range(1, n + 1):
+            name = f"{a.client}_{j['no']}_c{i}.png"
+            dest = gen / name
+            cmd = [sys.executable, str(SCRIPTS / "run_one.py"),
+                   img_arg(a.client, j), str((wd / j["prompt"]).resolve()), str(dest), "--send"]
+            before = set()
+            if jurl:
+                cmd += ["--url", jurl]              # 复用本图已开的专属对话
+            else:
+                before = _cdp_convo_urls()
+                cmd += ["--new"]                    # 本图首张：新开专属对话
+            rc = _run_once(cmd)
+            if rc == 2:
+                print("  exit 2：发送未确认提交，免费重试一次…")
+                rc = _run_once(cmd)
+            if rc == 1:
+                print("  exit 1：轮询超时，grab_last 补抓…")
+                subprocess.run([sys.executable, str(SCRIPTS / "grab_last.py"), str(dest)])
+            elif rc == 3:
+                print("  ❌ exit 3：硬错误（通道/文件/页面结构），停止本轮批量，先排障（看上方报错与 _debug 截图）")
+                hard_fail = True
+                break
+            if not jurl:  # 首张 --new 后捕获并固化本图对话 URL
+                newu = sorted(_cdp_convo_urls() - before)
+                if newu:
+                    jurl = j["conversation_url"] = newu[-1]
+                    save(a.client, d)
+                    print(f"  本图专属对话已固化 → {jurl}")
+            if dest.exists():
+                dg = _md5_file(dest)
+                if dg in seen:
+                    dup = gen / (name[:-4] + "_dup.png")
+                    dest.replace(dup)
+                    print(f"  ⚠️ 候选 {i}/{n} 与「{seen[dg]}」内容完全相同（复述旧图/补抓陈图），已改名 {dup.name}、不计入候选")
+                else:
+                    seen[dg] = name
+                    outs.append(name)
+                    print(f"  ✅ 候选 {i}/{n}：{name}")
+            else:
+                print(f"  ❌ 候选 {i}/{n} 未拿到文件（看 _debug 截图诊断）")
+        j["outputs"] = outs
+        j["status"] = "awaiting_qc" if outs else "prompted"
+        save(a.client, d)
+        if outs:
+            print(f"→ 该单出完，请立即 QC（铁律2）：python c_batch.py qc {a.client} --no {j['no']}")
+        else:
+            print("→ 本轮没有有效候选，状态回 prompted，排障后重跑。")
+        if hard_fail:
+            break
+
+
+def cmd_qc(a):
+    d = load(a.client)
+    j = next((x for x in d["jobs"] if x["no"] == a.no), None)
+    if not j:
+        raise SystemExit(f"没有单子 no={a.no}")
+    if not j["outputs"]:
+        raise SystemExit("该单还没有候选（先 run）")
+    out = qc_dir(a.client) / f"{a.client}_{a.no}_qc.png"
+    gen = gen_dir(a.client)
+    imgs = [str((work_dir(a.client) / j["input"]).resolve())] + [str(gen / o) for o in j["outputs"]]
+    # 传 shot+subjects：qc_sheet 据此加一排"脸部放大"对比（脸漂是最高频判项，一张图看全身+脸、agent 不必再现写裁图脚本）
+    cmd = [sys.executable, str(SCRIPTS / "qc_sheet.py"), str(out),
+           "--shot", j.get("shot") or "full", "--subjects", str(j.get("subjects") or 2)] + imgs
+    rc = subprocess.run(cmd).returncode
+    if rc != 0:
+        raise SystemExit("拼 QC 对比图失败")
+    print(f"✅ QC 对比图（含脸部放大排）：{out} —— 只需 Read 这一张做 QC，别再逐图/裁图重复读")
+    print("对照 templates\\景别判定与QC手册.md 的 2C 评分单逐项打勾（9 项全✓才可 select）；")
+    print(f"  通过：python c_batch.py select {a.client} --no {a.no} --pick <N> [--notes \"...\"]")
+    print(f"  全废：python c_batch.py select {a.client} --no {a.no} --fail --notes \"原因\"")
+
+
+def cmd_select(a):
+    from PIL import Image
+    d = load(a.client)
+    j = next((x for x in d["jobs"] if x["no"] == a.no), None)
+    if not j:
+        raise SystemExit(f"没有单子 no={a.no}")
+    if a.fail:
+        j["status"] = "qc_fail"
+        j["qc_notes"] = (j["qc_notes"] + " | " if j["qc_notes"] else "") + (a.notes or "qc_fail")
+        save(a.client, d)
+        print(f"已判废 {a.no}。出路：① set --no {a.no} --shot/--scene/--subjects 改打法（自动回 pending 再 prompt）；"
+              "② 直接 prompt 重装配（模板更新后用）；③ 直接 run 重出一轮候选。")
+        return
+    if not a.pick:
+        raise SystemExit("要么 --pick N 选片，要么 --fail 判废")
+    name = f"{a.client}_{a.no}_c{a.pick}.png"
+    if j["outputs"] and name not in j["outputs"]:
+        raise SystemExit(f"候选 {name} 不在该单的有效候选里：{j['outputs']}\n"
+                         "  （--pick 按文件名里的 cN 填；被查重剔除的 *_dup 不可选）")
+    p = gen_dir(a.client) / name
+    if not p.exists():
+        raise SystemExit(f"找不到候选文件 {p}")
+    with Image.open(p) as im:
+        long_edge = max(im.size)
+    j["selected"] = name
+    j["needs_upscale"] = bool(long_edge < UPSCALE_EDGE)
+    j["status"] = "selected"
+    try:
+        pp = picks_path(a.client); pp.parent.mkdir(parents=True, exist_ok=True)
+        rec = {"no": a.no, "shot": j.get("shot"), "subjects": j.get("subjects"),
+               "scene": j.get("scene"), "attrs": j.get("attrs"),
+               "candidates": j.get("outputs", []), "picked": name, "scores": None}
+        with open(pp, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+    if a.notes:
+        j["qc_notes"] = (j["qc_notes"] + " | " if j["qc_notes"] else "") + a.notes
+    save(a.client, d)
+    ups = f"长边 {long_edge}px → 需 Topaz 放大" if j["needs_upscale"] else f"长边 {long_edge}px，达标"
+    print(f"✅ {a.no} 选定 {name}（{ups}）")
+
+
+KEY_LABEL = {"natural": "自然", "warm": "暖", "overcast": "冷"}
+
+
+def _final_name(j: dict, d: dict) -> str:
+    """成片规范名：<原图名>__<素材库>__<色调>__final.png（带身份+场景库+色调）。"""
+    stem = j.get("orig_name") or Path(j["input"]).stem
+    lib = scene_lib.library_label() or (d.get("series") or "lib")
+    key = KEY_LABEL.get(d.get("key") or "natural", d.get("key") or "natural")
+    return f"{stem}__{lib}__{key}__final.png"
+
+
+def cmd_collect(a):
+    d = load(a.client)
+    root = getattr(a, "outdir", None) or scene_lib.output_root()   # 默认 <工作目录>/output；不落 skill
+    dst = Path(root) / d["client"]
+    dst.mkdir(parents=True, exist_ok=True)
+    gen = gen_dir(a.client)
+    done, ups = [], []
+    for j in d["jobs"]:
+        if j["status"] != "selected":
+            continue
+        src = gen / j["selected"]
+        if not src.exists():
+            print(f"⚠️ {j['no']} 选片文件丢失：{src}")
+            continue
+        out = dst / _final_name(j, d)
+        if out.exists() and _md5_file(out) != _md5_file(src):   # 同名不同图 → 加序号防覆盖
+            i = 2
+            while (dst / f"{out.stem}_{i}{out.suffix}").exists():
+                i += 1
+            out = dst / f"{out.stem}_{i}{out.suffix}"
+        shutil.copy2(src, out)                                   # 原生像素，不放大
+        j["final"] = str(out)
+        j["status"] = "done"
+        done.append(out.name)
+        if j["needs_upscale"]:
+            ups.append(j["no"])
+    save(a.client, d)
+    print(f"✅ 归集 {len(done)} 张成片 → {dst}")
+    for nm in done:
+        print(f"   {nm}")
+    if ups:
+        print("需 Topaz 放大兜底（长边不足 ~2K）：", ", ".join(ups))
+    print(f'拼套图样片：python make_grid.py "{dst}" --nogap <左上> <右上> <左下> <右下>')
+
+
+def cmd_status(a):
+    d = load(a.client)
+    convo = sum(1 for j in d["jobs"] if j.get("conversation_url"))
+    print(f"客户 {d['client']} | 基调 {d.get('key') or '未定'} | 对话=每图独立（已开 {convo}/{len(d['jobs'])}）")
+    print(f"工作区(中间产物) {work_dir(a.client)}")
+    print(f"{'no':<4}{'shot':<9}{'scene':<16}{'status':<13}{'cand':<5}{'sel':<22}{'ups':<5}notes")
+    for j in d["jobs"]:
+        print(f"{j['no']:<4}{(j['shot'] or '-'):<9}{(j['scene'] or '-'):<16}{j['status']:<13}"
+              f"{len(j['outputs']):<5}{(j['selected'] or '-'):<22}"
+              f"{('Y' if j['needs_upscale'] else '-' if j['needs_upscale'] is None else 'N'):<5}"
+              f"{(j['qc_notes'][:30] or '')}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Workflow C 生产化批量层（manifest 状态机）")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("init"); p.add_argument("client")
+    p.add_argument("--from", dest="from_dir", help="把该路径下图片收进临时工作区 input/ 再逐图建单；可为单张图(单图入口)或整文件夹(批量)")
+    p = sub.add_parser("add"); p.add_argument("client"); p.add_argument("--image", required=True, help="单张新原片路径（无 manifest 时自动建账）")
+    p.add_argument("--shot"); p.add_argument("--subjects", type=int, choices=[1, 2])
+    p.add_argument("--scene"); p.add_argument("--attrs", help="person_attrs JSON 内联（PS5.1 会吞引号→改用 --attrs-file）")
+    p.add_argument("--attrs-file", dest="attrs_file", help="从 JSON 文件读 person_attrs（避开 PS5.1 引号陷阱，首选）")
+    p = sub.add_parser("set"); p.add_argument("client")
+    p.add_argument("--url"); p.add_argument("--series"); p.add_argument("--key", choices=["warm", "overcast", "natural",
+                   "golden", "cool", "暖", "冷", "自然", "写实", "原色", "real"])
+    p.add_argument("--no"); p.add_argument("--shot"); p.add_argument("--subjects", type=int, choices=[1, 2])
+    p.add_argument("--scene"); p.add_argument("--candidates", type=int)
+    p.add_argument("--reuse", choices=["relaxed", "distinct"],
+                   help="选景复用策略：relaxed=允许跨景别复用同一场景+复用即自动变构图(默认)；distinct=尽量不重样")
+    p.add_argument("--attrs", help="person_attrs JSON 内联（PS5.1 会吞单引号里的引号→改用 --attrs-file）")
+    p.add_argument("--attrs-file", dest="attrs_file", help="从 JSON 文件读 person_attrs（避开 PS5.1 引号陷阱，首选）")
+    p = sub.add_parser("plan"); p.add_argument("client")
+    p = sub.add_parser("prompt"); p.add_argument("client"); p.add_argument("--no")
+    p = sub.add_parser("run"); p.add_argument("client"); p.add_argument("--no")
+    p.add_argument("--max", type=int, default=1); p.add_argument("--send", action="store_true",
+                   help="真出图（不带=干跑：只填词截图不发送）")
+    p.add_argument("--dry", action="store_true", help="强制干跑（即使误带了 --send 也不发送）")
+    p = sub.add_parser("qc"); p.add_argument("client"); p.add_argument("--no", required=True)
+    p = sub.add_parser("select"); p.add_argument("client"); p.add_argument("--no", required=True)
+    p.add_argument("--pick", type=int); p.add_argument("--fail", action="store_true"); p.add_argument("--notes")
+    p = sub.add_parser("collect"); p.add_argument("client")
+    p.add_argument("--outdir", help="成片输出根(覆盖 默认<工作目录>/output / config paths.outputs / WBG_OUTPUT_ROOT)")
+    p = sub.add_parser("status"); p.add_argument("client")
+
+    a = ap.parse_args()
+    return {"init": cmd_init, "add": cmd_add, "set": cmd_set, "plan": cmd_plan, "prompt": cmd_prompt,
+            "run": cmd_run, "qc": cmd_qc, "select": cmd_select, "collect": cmd_collect,
+            "status": cmd_status}[a.cmd](a) or 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+============================================================
+
+dump_all.bat：
+@echo off
+chcp 65001 >nul
+python "%~dp0dump_all.py"
+echo.
+pause
+
+
+============================================================
+
+dump_all.py：
+# -*- coding: utf-8 -*-
+"""一键导出：把本脚本所在目录下的所有文本文件内容写入一个 txt。
+格式：  文件名：<内容>   （文件之间用分隔线隔开）
+跳过二进制文件（.pyc/图片/压缩包等）和输出文件自身。
+"""
+import os
+
+OUT_NAME = "all_files_content.txt"
+# 视为二进制、跳过内容读取的扩展名
+SKIP_EXT = {
+    ".pyc", ".pyo", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp",
+    ".ico", ".zip", ".gz", ".7z", ".rar", ".exe", ".dll", ".pdf",
+    ".docx", ".xlsx", ".pptx", ".mp4", ".mov", ".bin",
+}
+
+
+def main():
+    base = os.path.dirname(os.path.abspath(__file__))
+    out_path = os.path.join(base, OUT_NAME)
+
+    files = sorted(
+        f for f in os.listdir(base)
+        if os.path.isfile(os.path.join(base, f)) and f != OUT_NAME
+    )
+
+    written = 0
+    with open(out_path, "w", encoding="utf-8") as o:
+        for f in files:
+            ext = os.path.splitext(f)[1].lower()
+            o.write(f + "：")
+            if ext in SKIP_EXT:
+                o.write("[二进制文件，已跳过内容]")
+            else:
+                try:
+                    with open(os.path.join(base, f), "r", encoding="utf-8") as fh:
+                        o.write("\n" + fh.read())
+                    written += 1
+                except Exception as e:
+                    o.write("[无法以文本读取: %s]" % e)
+            o.write("\n\n" + "=" * 60 + "\n\n")
+
+    print("已写入 %d 个文本文件 -> %s" % (written, out_path))
+
+
+if __name__ == "__main__":
+    main()
+
+
+============================================================
+
+find_convo.py：
+"""只读小工具：按对话ID短号在 ChatGPT 对话列表里找完整 URL。
+用法： python find_convo.py 6a22604d
+读侧栏 a[href^="/c/"]（不发消息、不出图）。"""
+from __future__ import annotations
+import sys
+from playwright.sync_api import sync_playwright
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+CDP = "http://127.0.0.1:9222"
+prefix = (sys.argv[1] if len(sys.argv) > 1 else "").strip().lower()
+
+with sync_playwright() as p:
+    browser = p.chromium.connect_over_cdp(CDP, timeout=15000)
+    ctx = browser.contexts[0]
+    cg = [pg for pg in ctx.pages if "chatgpt.com" in (pg.url or "")]
+    page = cg[-1] if cg else (ctx.pages[0] if ctx.pages else ctx.new_page())
+    if "chatgpt.com" not in (page.url or ""):
+        page.goto("https://chatgpt.com/", wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(3000)
+
+    # 确保侧栏加载：滚动历史区域让更多对话渲染出来
+    page.wait_for_timeout(2000)
+    data = page.evaluate(
+        """async () => {
+            const nav = document.querySelector('nav');
+            if (nav) { for (let k=0;k<6;k++){ nav.scrollTop = nav.scrollHeight; await new Promise(r=>setTimeout(r,400)); } }
+            const seen = {};
+            const out = [];
+            for (const a of document.querySelectorAll('a[href^="/c/"]')) {
+                const m = a.getAttribute('href').match(/\\/c\\/([0-9a-f-]+)/i);
+                if (!m) continue;
+                const id = m[1];
+                if (seen[id]) continue; seen[id] = 1;
+                out.push({id, title: (a.textContent||'').trim().slice(0,40)});
+            }
+            return {items: out};
+        }"""
+    )
+    if isinstance(data, dict) and data.get("error"):
+        print("拉对话列表失败 HTTP", data["error"])
+        raise SystemExit(1)
+    items = data.get("items", [])
+    print(f"共 {len(items)} 个对话")
+    hits = [it for it in items if str(it["id"]).lower().startswith(prefix)] if prefix else []
+    if hits:
+        for it in hits:
+            print("命中 →", it["title"])
+            print("URL  →", f"https://chatgpt.com/c/{it['id']}")
+    else:
+        print(f"没找到以 {prefix} 开头的对话。列出最近 15 个供核对：")
+        for it in items[:15]:
+            print(f"  {it['id'][:8]}  {it['title']}")
+
+
+============================================================
+
+grab_last.py：
+"""从当前已打开的 ChatGPT 页面抓最后一张助手生成图存盘（不重新发送）。
+用法：python grab_last.py <out_name>
+适用：run_one.py 因思考超时没抓到，但图已在页面上时补抓。
+"""
+from __future__ import annotations
+
+import base64
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+CDP = "http://127.0.0.1:9222"
+ROOT = Path(__file__).resolve().parent.parent
+# 产物不落 skill：默认临时目录；c_batch 传绝对 out 路径=直接写到那，WBG_DEBUG_DIR 指定截图位置。
+_TMP = Path(tempfile.gettempdir()) / "wedding-photo-ai"
+GEN_DIR = _TMP / "_generated"
+DEBUG_DIR = Path(os.environ.get("WBG_DEBUG_DIR") or (_TMP / "_debug"))
+GEN_DIR.mkdir(parents=True, exist_ok=True)
+DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+
+# 上传原图的 alt 是文件名或空串；生成图 alt 是非空描述文字（中文「已生成图片…」/英文「Generated image…」）。
+# 判据＝非空且不是文件名，与界面语言无关——必须排除上传原图（文件名/空 alt）。
+UPLOAD_EXTS = (".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".heic")
+
+
+def main() -> int:
+    out_name = sys.argv[1] if len(sys.argv) > 1 else "grabbed.png"
+    with sync_playwright() as p:
+        browser = p.chromium.connect_over_cdp(CDP, timeout=15000)
+        ctx = browser.contexts[0]
+        pages = [pg for pg in ctx.pages if "chatgpt.com" in (pg.url or "")]
+        page = pages[-1] if pages else ctx.pages[-1]
+        print("PAGE:", page.url)
+
+        loc = page.locator("main img[alt]")
+        n = loc.count()
+        print(f"  main img[alt] -> {n}")
+        chosen = None
+        for i in range(n - 1, -1, -1):
+            src = loc.nth(i).get_attribute("src")
+            alt = (loc.nth(i).get_attribute("alt") or "").strip()
+            if not src or src.startswith("data:") or "backend-api/estuary/content" not in src:
+                continue
+            # 生成图 alt＝非空描述文字（中/英 UI 都行）；上传附件 alt＝文件名或空串，排除之。
+            if alt and not alt.lower().endswith(UPLOAD_EXTS):
+                chosen = src
+                break
+        if chosen:
+            print("  CHOSEN:", chosen[:90])
+
+        try:
+            page.screenshot(path=str(DEBUG_DIR / "grab_diag.png"))
+        except Exception:
+            pass
+        if not chosen:
+            print("⚠️ 没找到可下载的图，看 grab_diag.png")
+            return 1
+
+        b64 = page.evaluate(
+            """async (url) => {
+                const r = await fetch(url);
+                const b = await r.blob();
+                return await new Promise(res => {
+                    const fr = new FileReader();
+                    fr.onload = () => res(fr.result.split(',')[1]);
+                    fr.readAsDataURL(b);
+                });
+            }""",
+            chosen,
+        )
+        op = Path(out_name)
+        out_path = op if op.is_absolute() else (GEN_DIR / out_name)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(base64.b64decode(b64))
+        print("OK saved:", out_path, out_path.stat().st_size, "bytes")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+============================================================
+
+grab_url.py：
+"""导航到指定对话 URL，抓取其中的真生成图并存盘。
+用法： python grab_url.py <对话URL> <out_name>
+"""
+import base64
+import sys
+import tempfile
+from pathlib import Path
+from playwright.sync_api import sync_playwright
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+CDP = "http://127.0.0.1:9222"
+ROOT = Path(__file__).resolve().parent.parent
+GEN_DIR = Path(tempfile.gettempdir()) / "wedding-photo-ai" / "_generated"  # 产物不落 skill
+GEN_DIR.mkdir(parents=True, exist_ok=True)
+
+# 上传附件 alt＝文件名或空串；生成图 alt＝非空描述文字（中文「已生成图片…」/英文「Generated image…」）。
+UPLOAD_EXTS = (".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".heic")
+
+
+def gen_src(page):
+    loc = page.locator("main img[alt]")
+    n = loc.count()
+    for i in range(n - 1, -1, -1):
+        s = loc.nth(i).get_attribute("src")
+        alt = (loc.nth(i).get_attribute("alt") or "").strip()
+        if not s or s.startswith("data:") or "backend-api/estuary/content" not in s:
+            continue
+        # 判据＝非空且不是文件名，与界面语言无关（不再硬依赖中文「已生成图片」）。
+        if alt and not alt.lower().endswith(UPLOAD_EXTS):
+            return s
+    return None
+
+
+def main():
+    url = sys.argv[1]
+    out_name = sys.argv[2]
+    with sync_playwright() as p:
+        browser = p.chromium.connect_over_cdp(CDP, timeout=15000)
+        ctx = browser.contexts[0]
+        page = ctx.new_page()
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            # 重对话上图可能还没加载完；轮询到连续两次拿到同一张稳定生成图再抓（替代裸 6s 等待，防抢在加载完成前）。
+            src, prev = None, object()
+            for _ in range(20):
+                page.wait_for_timeout(1500)
+                cur = gen_src(page)
+                if cur and cur == prev:
+                    src = cur
+                    break
+                prev = cur
+            src = src or gen_src(page)
+            if not src:
+                print("没找到生成图")
+                return 1
+            b64 = page.evaluate(
+                """async (url) => { const r = await fetch(url); const b = await r.blob();
+                    return await new Promise(res => { const fr = new FileReader();
+                    fr.onload = () => res(fr.result.split(',')[1]); fr.readAsDataURL(b); }); }""",
+                src,
+            )
+            op = Path(out_name)
+            out = op if op.is_absolute() else (GEN_DIR / out_name)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(base64.b64decode(b64))
+            print("已保存:", out)
+        finally:
+            page.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+============================================================
+
+make_grid.py：
+"""把 4 张图拼成 2x2 四宫格（等大格子，cover 居中裁切）。
+用法： python make_grid.py <文件夹> [--nogap] [--ratio 3:4|4:5] [--name 输出名.png] [文件名1..4]
+不给文件名则取文件夹内前 4 张(排除四宫格)。--nogap 无缝拼接。
+--ratio 选格子长宽比（默认 3:4 全身；4:5 适配中近景册，少裁画面）。
+输出名默认 <文件夹名>_四宫格.png（文件夹名通常=客户名），--name 可改。
+"""
+import sys
+from pathlib import Path
+from PIL import Image
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+folder = Path(sys.argv[1])
+argv = sys.argv[2:]
+nogap = "--nogap" in argv
+
+
+def _flag_val(name, default=None):
+    if name in argv and argv.index(name) + 1 < len(argv):
+        return argv[argv.index(name) + 1]
+    return default
+
+
+ratio = _flag_val("--ratio", "3:4")
+out_name = _flag_val("--name")
+# 取正向文件名参数时，跳过 --flag 及其取值
+consumed = set()
+for fl in ("--ratio", "--name"):
+    if fl in argv:
+        i = argv.index(fl)
+        consumed.update({i, i + 1})
+names = [a for k, a in enumerate(argv) if not a.startswith("--") and k not in consumed]
+exts = {".png", ".jpg", ".jpeg", ".webp"}
+if names:
+    files = [folder / n for n in names]
+else:
+    files = sorted([p for p in folder.iterdir() if p.suffix.lower() in exts and "四宫格" not in p.stem])[:4]
+print("拼接:", [f.name for f in files])
+
+try:
+    rw, rh = (int(x) for x in ratio.split(":"))
+    assert rw > 0 and rh > 0
+except Exception:
+    rw, rh = 3, 4
+cell_w = 780
+cell_h = int(round(cell_w * rh / rw))  # 3:4→1040、4:5→975；等大格子
+
+def cover(img, w, h):
+    iw, ih = img.size
+    scale = max(w / iw, h / ih)
+    img = img.resize((int(iw * scale), int(ih * scale)))
+    nw, nh = img.size
+    left, top = (nw - w) // 2, (nh - h) // 2
+    return img.crop((left, top, left + w, top + h))
+
+cells = [cover(Image.open(f).convert("RGB"), cell_w, cell_h) for f in files]
+gap = 0 if nogap else 14
+W = cell_w * 2 + gap * 3
+H = cell_h * 2 + gap * 3
+canvas = Image.new("RGB", (W, H), (255, 255, 255))
+pos = [(gap, gap), (gap * 2 + cell_w, gap),
+       (gap, gap * 2 + cell_h), (gap * 2 + cell_w, gap * 2 + cell_h)]
+for c, p in zip(cells, pos):
+    canvas.paste(c, p)
+out = folder / (out_name or f"{folder.name}_四宫格.png")
+canvas.save(out)
+print("saved", out, canvas.size)
+
+
+============================================================
+
+match_scene.py：
+r"""Workflow C·人物入景：按景别从场景目录选图 + 装配好提示词（不联网、不调用视觉）。
+景别(full/medium/close/closeup)由 Claude Code 看人物原片判定后传入；本脚本只做"查表选图 + 拼提示词"。
+
+两种模板：
+  默认（文字版）：人物入景_通用块与模板.md —— 只传人物、场景走文字重生成。
+  --ref（双图暖金版）：人物入景_双图暖金版.md —— 图A人物 + 图B真实场景plate 双图上传，
+                       黄金时刻侧逆光重打光、浅景深、电影调色、解剖锁脸（实测更协调、有光影）。
+
+用法：
+  # 文字版（旧行为，兼容）
+  python match_scene.py --shot full --key overcast [--scene id] [--out ..\output\prompts\06.md]
+  # 双图暖金版（推荐）：装配双图提示词 + 打印要一起上传的 plate 路径
+  python match_scene.py --ref --shot full --key warm --subjects 2 [--scene id] [--out ...]
+  # 只列某景别的排序候选 id（供 c_batch 排重选景，不需 --key）
+  python match_scene.py --rank-only --shot medium
+"""
+from __future__ import annotations
+import argparse, json, re, sys
+from pathlib import Path
+import scene_lib  # 场景 plate 统一从共享素材库解析（外置·UNC 优先，回退本地 scenes/）
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+ROOT = Path(__file__).resolve().parent.parent
+TEMPLATE = ROOT / "templates" / "人物入景_通用块与模板.md"
+TEMPLATE_REF = ROOT / "templates" / "人物入景_双图暖金版.md"
+CATALOG = ROOT / "scenes" / "catalog.json"
+SCENES_DIR = ROOT / "scenes"
+PROFILES = ROOT / "scenes" / "series_profiles.json"
+
+
+def load_profiles(path=PROFILES) -> dict:
+    """读 series_profiles.json（场景配置卡）。缺文件则返回空 dict。"""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _section(text: str, tag: str, src: str = "模板") -> str:
+    m = re.search(rf"==={re.escape(tag)}===\s*\n(.*?)\n===/{re.escape(tag)}===", text, re.S)
+    if not m:
+        raise SystemExit(f"{src}缺少区块 ==={tag}===，请检查模板文件")
+    return m.group(1).strip()
+
+
+def load_shots(text: str) -> dict:
+    shots = {}
+    for line in _section(text, "SHOTS").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        p = [x.strip() for x in line.split("|")]
+        if len(p) >= 6:  # shot|name|aspect|visible|dof|placement
+            shots[p[0]] = dict(name=p[1], aspect=p[2], visible=p[3], dof=p[4], placement=p[5])
+    return shots
+
+
+# 选图排序：full 优先有前景引导路径且构图为长路径；medium 优先散花/花海；近景/特写任意。
+RANK = {
+    "full":    lambda s: (0 if s.get("has_foreground_path") else 1,
+                          0 if s.get("composition") in ("long_path_Scurve", "straight_path") else 1),
+    "medium":  lambda s: (0 if s.get("composition") in ("scattered_petals", "dense_field") else 1, 0),
+    "close":   lambda s: (0, 0),
+    "closeup": lambda s: (0, 0),
+}
+
+# 景别有方向：全身>中景>近景>特写（看到的场景由多到少）。宽景别的图能裁进窄景别用，
+# 窄景别的图（花毯特写没纵深）不能撑起宽景别。一张图能服务某景别 ⇔ 它支持的最宽景别 ≤ 该景别。
+# 这样同一片好场景能被远近多种景别复用 → 像同一次拍摄的系列；近景/特写池也不再被几张图卡死。
+SHOT_ORDER = {"full": 0, "medium": 1, "close": 2, "closeup": 3}
+
+
+def widest_shot_idx(entry) -> int:
+    idxs = [SHOT_ORDER[f] for f in entry.get("fits_shot", []) if f in SHOT_ORDER]
+    return min(idxs) if idxs else 99
+
+
+def can_serve(entry, shot) -> bool:
+    """plate 能否服务 shot：支持的最宽景别 ≤ 请求景别（宽→窄可借，窄→宽不行）。"""
+    return widest_shot_idx(entry) <= SHOT_ORDER.get(shot, 99)
+
+
+def proportion_clauses(chosen: dict, shot_key: str, occlusion_fg: str = "花瓣／草叶") -> dict:
+    """把场景侧 figure_anchor/view_angle/has_fg_elements + 景别 → 【人景比例·透视】块的具体子句。
+    这是 v2.1 的"标签→提示词映射"在装配层的落地（仅描述人物站位/占比/接地/机位，场景长相交给图B）。"""
+    fa = chosen.get("figure_anchor") or {}
+    foot = fa.get("foot") or [0.5, 0.9]
+    fx = foot[0]
+    gy = fa.get("ground_y", foot[1])
+    xside = "偏左" if fx < 0.4 else ("偏右" if fx > 0.6 else "居中")
+    yband = "下三分之一" if gy > 0.66 else ("中部偏下" if gy > 0.45 else "中部")
+    anchor = (f"把人物安置在画面{xside}的可信站立区、脚部／裙摆接地线落在画面{yband}、"
+              f"与地面有合理接触并落下柔和接地阴影")
+    va = chosen.get("view_angle", "eye")
+    horizon = {
+        "eye": "机位平视、视平线约在画面中部，近大远小自然真实",
+        "high": "机位略带俯视（与图B一致）、地面占画面主体，人物从略高角度被自然收入、不变形",
+        "low": "机位略带仰视、视平线偏低，仰角不夸张",
+    }.get(va, "机位平视、视平线约在画面中部")
+    scale = {
+        "full": "全身完整入镜、含完整裙摆／拖尾，人物约占画面高度 70–85%",
+        "medium": "约腰／胯以上、脚不入镜，人物约占画面高度 60–75%",
+        "close": "胸部以上、头肩胸占画面主体",
+        "closeup": "脸部与肩颈紧凑特写",
+    }.get(shot_key, "按景别合理占比")
+    # 遮挡句默认"裙摆下缘可见"，只在 full/medium 成立；close/closeup 是脸肩特写、画面无裙摆，
+    # 强加"遮挡裙摆最下缘"会自相矛盾——按景别 gate，窄景别改输出"脚下/身前干净"。
+    occ = ((chosen.get("has_fg_elements") is True) and bool((occlusion_fg or "").strip())
+           and shot_key in ("full", "medium"))
+    occlusion = (f"让前景的{occlusion_fg}自然遮挡裙摆最下缘，增强真实前后层次与“踩进场景”的实拍感"
+                 if occ else "前景无需额外遮挡物，保持人物脚下／身前干净自然")
+    return {"ANCHOR_CLAUSE": anchor, "HORIZON_CLAUSE": horizon,
+            "SCALE_CLAUSE": scale, "OCCLUSION_CLAUSE": occlusion}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--shot", required=True, choices=["full", "medium", "close", "closeup"])
+    ap.add_argument("--key", default="natural",
+                    choices=["warm", "overcast", "natural",
+                             "golden", "cool", "暖", "冷", "自然", "写实", "原色", "real"],
+                    help="光线基调（默认 natural 自然写实/SHENBAI 调）：natural/自然/写实/原色=自然写实·贴合素材真实色调（默认）；warm/golden/暖=暖金黄昏侧逆光；overcast/cool/冷=清新微冷")
+    ap.add_argument("--catalog", default=str(CATALOG))
+    ap.add_argument("--profiles", default=str(PROFILES),
+                    help="场景配置卡 json（默认 scenes\\series_profiles.json；测试可指向临时文件）")
+    ap.add_argument("--series", default=None, help="只用该 series 的场景（一本相册一个概念池，如 bbsh）")
+    ap.add_argument("--scene", default=None, help="强制指定场景 id（不想用自动选图时）")
+    ap.add_argument("--n", type=int, default=3, help="打印候选数")
+    ap.add_argument("--out", default=None, help="把装配好的提示词写到这个 .md")
+    ap.add_argument("--ref", action="store_true",
+                    help="双图·真实场景参考·暖金版（输出双图提示词 + 要上传的 plate 路径）")
+    ap.add_argument("--subjects", type=int, choices=[1, 2], default=2, help="--ref 时人数(1单人/2双人)")
+    ap.add_argument("--rank-only", dest="rank_only", action="store_true",
+                    help="只打印该景别的排序候选 id（每行一个，供 c_batch 排重选景）")
+    a = ap.parse_args()
+    # 暖/冷别名归一：golden/暖→warm，cool/冷→overcast
+    if a.key:
+        a.key = {"golden": "warm", "暖": "warm", "cool": "overcast", "冷": "overcast",
+                 "自然": "natural", "写实": "natural", "原色": "natural", "real": "natural"}.get(a.key, a.key)
+
+    data = json.loads(Path(a.catalog).read_text(encoding="utf-8"))
+    scenes = data.get("scenes", data if isinstance(data, list) else [])
+    if a.series:
+        scenes = [s for s in scenes if s.get("series") == a.series]
+    # 层级选格：能服务该景别的都进池（宽图可借给窄景别）；
+    # 排序＝原生景别(fits_shot 含该景别)优先、借来的宽图排后，组内再按 RANK 细排。
+    cands = sorted([s for s in scenes if can_serve(s, a.shot)],
+                   key=lambda s: (0 if a.shot in s.get("fits_shot", []) else 1, RANK[a.shot](s)))
+
+    # 只列排序候选 id（给 c_batch 排重选景用，不需模板/基调）
+    if a.rank_only:
+        for s in cands:
+            print(s.get("id"))
+        return 0
+
+    if not a.ref and a.key == "natural":
+        raise SystemExit("natural（默认基调）只有双图版模板支持：请加 --ref；"
+                         "或文字版改用 --key warm|overcast（文字版模板只有这两个基调块）")
+
+    tpl_path = TEMPLATE_REF if a.ref else TEMPLATE
+    src = tpl_path.name
+    tpl = tpl_path.read_text(encoding="utf-8")
+    skeleton = _section(tpl, "SKELETON", src)
+    key_block = _section(tpl, f"KEY:{a.key}", src)
+    shots = load_shots(tpl)
+    shot = shots.get(a.shot)
+    if not shot:
+        raise SystemExit(f"模板 SHOTS 里没有 {a.shot}")
+
+    if a.scene:
+        chosen = next((s for s in scenes if s.get("id") == a.scene), None)
+        if not chosen:
+            raise SystemExit(f"目录里找不到场景 id={a.scene}")
+        if not can_serve(chosen, a.shot):
+            print(f"⚠️ 场景 {a.scene} 偏窄（fits_shot={chosen.get('fits_shot')}），可能撑不起更宽的 {a.shot}"
+                  "（景深易塌/穿帮，自检留意）")
+    elif cands:
+        chosen = cands[0]
+    else:
+        raise SystemExit(f"目录里没有适配 {a.shot} 的场景，请先在 catalog.json 补 fits_shot 标签。")
+
+    print(f"景别={a.shot} 基调={a.key}{' 双图ref' if a.ref else ''} → 场景候选（默认取第1个★，要换用 --scene <id>）：")
+    for s in (cands[:a.n] or [chosen]):
+        mark = "★" if s.get("id") == chosen.get("id") else " "
+        print(f"  {mark} {s.get('id')}  [{s.get('composition')}]  {s.get('notes', '')}")
+
+    comp = (chosen.get("comp_prompt") or "").strip()
+    if not comp:
+        print(f"⚠️ 场景 {chosen.get('id')} 没填 comp_prompt，请到 catalog.json 补（构图描述、删掉光照句）。")
+
+    prompt = (skeleton
+              .replace("{SHOT_NAME}", shot["name"])
+              .replace("{ASPECT}", shot["aspect"])
+              .replace("{VISIBLE_RANGE}", shot["visible"])
+              .replace("{DOF_CLAUSE}", shot["dof"])
+              .replace("{PLACEMENT_CLAUSE}", shot["placement"])
+              .replace("{SCENE_COMP}", comp)
+              .replace("{KEY_BLOCK}", key_block))
+
+    if a.ref:
+        # 双图版·场景配置卡（series→profile；缺配置卡则报错引导，模板/脚本不用改、只补一条卡）
+        profiles = load_profiles(a.profiles)
+        series_id = a.series or chosen.get("series")
+        profile = profiles.get(series_id) if isinstance(profiles.get(series_id), dict) else None
+        if not profile:
+            raise SystemExit(f"找不到 series「{series_id}」的场景配置卡（scenes\\series_profiles.json）。"
+                             "新概念需先在该文件加一条配置卡（场景专属话）。")
+        # 填人数相关占位
+        prompt = (prompt
+                  .replace("{SUBJECTS_DESC}", _section(tpl, f"SUBJDESC:{a.subjects}", src))
+                  .replace("{SUBJECTS_NOUN}", _section(tpl, f"SUBJNOUN:{a.subjects}", src))
+                  .replace("{SUBJECTS_BLOCK}", _section(tpl, f"SUBJBLOCK:{a.subjects}", src)))
+        # 【人景比例·透视】块：occlusion 名词由配置卡注入（空→省略遮挡句）
+        for k, v in proportion_clauses(chosen, a.shot, profile.get("occlusion_fg", "")).items():
+            prompt = prompt.replace("{" + k + "}", v)
+        # 场景配置卡·四轴拆开落地：把模板 13 个场景占位符用该 series 的说法填上
+        SCENE_FILL = [
+            ("{SCENE_LABEL}", "scene_label"), ("{SCENE_STRUCTURE}", "scene_structure"),
+            ("{GROUND_FEAT}", "ground_feat"), ("{GROUND_FEAT2}", "ground_feat2"),
+            ("{COLOR_ANCHOR}", "color_anchor"), ("{SCENE_AREA}", "scene_area"),
+            ("{SCENE_ELEMENTS}", "scene_elements"), ("{OVERCAST_COLOR}", "overcast_color"),
+            ("{OVERCAST_COLOR2}", "overcast_color2"), ("{DOF_SCENE_FULL}", "dof_scene_full"),
+            ("{DOF_SCENE_MEDIUM}", "dof_scene_medium"), ("{PLACEMENT_FULL}", "placement_full"),
+            ("{PLACEMENT_MEDIUM}", "placement_medium"),
+        ]
+        for ph, field in SCENE_FILL:
+            if field in profile:
+                prompt = prompt.replace(ph, profile[field])
+
+    plate = scene_lib.resolve_plate(chosen)  # 共享库优先：<库根>/<theme>/<source>，回退本地 scenes/<file>
+
+    if a.out:
+        outp = Path(a.out)
+        outp.parent.mkdir(parents=True, exist_ok=True)
+        outp.write_text(prompt, encoding="utf-8")
+        print("✅ 已写出提示词：", outp)
+        if a.ref:
+            print("PLATE:", plate)  # 要和人物一起双图上传的真实场景图
+            print(r"→ 下一步(双图上传)：python scripts\run_one.py <人物原片>,%s %s <out.png> --send --url <对话URL>" % (plate, a.out))
+        else:
+            print(r"→ 下一步：python scripts\run_one.py <人物原片> %s <out.png> --send --url <对话URL>" % a.out)
+    else:
+        if a.ref:
+            print("PLATE:", plate)
+        print("\n----- 装配好的提示词（未写文件，加 --out 可保存）-----\n")
+        print(prompt)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+============================================================
+
+mock_compose.py：
+"""临时拼图(分析用)：输出到指定路径，不覆盖正式四宫格。
+用法： python mock_compose.py <out_path> <LT> <RT> <LB> <RB>
+四个位置顺序：左上 右上 左下 右下。无缝拼接。"""
+import sys
+from pathlib import Path
+from PIL import Image
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+out_path = Path(sys.argv[1])
+files = [Path(p) for p in sys.argv[2:6]]
+cell_w, cell_h = 780, 1040
+
+def cover(img, w, h):
+    iw, ih = img.size
+    scale = max(w / iw, h / ih)
+    img = img.resize((int(iw * scale), int(ih * scale)))
+    nw, nh = img.size
+    left, top = (nw - w) // 2, (nh - h) // 2
+    return img.crop((left, top, left + w, top + h))
+
+cells = [cover(Image.open(f).convert("RGB"), cell_w, cell_h) for f in files]
+gap = 0
+W, H = cell_w * 2, cell_h * 2
+canvas = Image.new("RGB", (W, H), (255, 255, 255))
+pos = [(0, 0), (cell_w, 0), (0, cell_h), (cell_w, cell_h)]
+for c, p in zip(cells, pos):
+    canvas.paste(c, p)
+canvas.save(out_path)
+print("saved", out_path, canvas.size)
+
+
+============================================================
+
+qc_sheet.py：
+r"""拼「原图 + 候选」对比图，供按手册逐项 QC 打分。
+用法： python qc_sheet.py <out.png> [--shot full|medium|close|closeup] [--subjects 1|2] <原图> <候选1> [候选2 ...]
+
+两排布局（一张图看全：agent 只需 Read 这一张，不必再逐图/现写裁脸脚本）：
+  上排：原图 + 各候选，统一高度，标 ORIG / C1..Cn。
+  下排：同一批图的**脸部放大**——按景别裁取顶部头部带并放大对齐（脸漂是 QC 最高频判项，必须看清脸）。
+标签用 ASCII，避免无中文字体环境乱码。"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+H = 1000          # 上排每张统一高度
+GAP = 14          # 图间白缝
+BAR = 46          # 标签条高度
+GAP_ROW = 18      # 两排之间白缝
+# 各景别"头部带"占原图高度的比例（裁顶部这一带做脸部放大）：景别越窄、脸占比越大、带越高。
+FACE_BAND = {"full": 0.34, "medium": 0.46, "close": 0.62, "closeup": 0.95}
+FONT_CANDIDATES = [
+    r"C:\Windows\Fonts\arialbd.ttf",
+    r"C:\Windows\Fonts\arial.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+]
+
+
+def _font(size=30):
+    for f in FONT_CANDIDATES:
+        try:
+            return ImageFont.truetype(f, size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def _flag(name, default=None):
+    if name in sys.argv:
+        i = sys.argv.index(name)
+        if i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+    return default
+
+
+def main() -> int:
+    shot = (_flag("--shot") or "full").lower()
+    _consumed = set()
+    for fl in ("--shot", "--subjects"):
+        if fl in sys.argv:
+            i = sys.argv.index(fl)
+            _consumed.update({i, i + 1})
+    pos = [a for k, a in enumerate(sys.argv) if k >= 1 and k not in _consumed and not a.startswith("--")]
+    if len(pos) < 2:
+        print(__doc__)
+        return 2
+    out = Path(pos[0])
+    paths = [Path(p) for p in pos[1:]]
+    for p in paths:
+        if not p.exists():
+            print("找不到：", p)
+            return 2
+
+    # 上排：统一高度
+    imgs = []
+    for p in paths:
+        im = Image.open(p).convert("RGB")
+        w = max(1, int(im.width * H / im.height))
+        imgs.append(im.resize((w, H)))
+    cols = [i.width for i in imgs]
+    W = sum(cols) + GAP * (len(imgs) - 1)
+
+    # 下排：脸部放大——裁原图顶部"头部带"，缩放到与上排同列等宽 → 各列脸带高度统一为 H*band
+    band = FACE_BAND.get(shot, 0.46)
+    fh = max(1, int(H * band))
+    faces = []
+    for src_p, col_w in zip(paths, cols):
+        im = Image.open(src_p).convert("RGB")
+        crop = im.crop((0, 0, im.width, max(1, int(im.height * band))))
+        faces.append(crop.resize((col_w, fh)))
+
+    total_h = BAR + H + GAP_ROW + BAR + fh
+    canvas = Image.new("RGB", (W, total_h), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+    font = _font()
+    # 上排
+    x = 0
+    for idx, im in enumerate(imgs):
+        label = "ORIG" if idx == 0 else f"C{idx}"
+        color = (30, 30, 30) if idx == 0 else (10, 90, 200)
+        draw.rectangle([x, 0, x + im.width, BAR], fill=(245, 245, 245))
+        draw.text((x + 12, 8), f"{label}  {paths[idx].name[:34]}", fill=color, font=font)
+        canvas.paste(im, (x, BAR))
+        x += im.width + GAP
+    # 下排（脸部放大）
+    face_bar_y = BAR + H + GAP_ROW
+    face_y = face_bar_y + BAR
+    x = 0
+    for idx, fim in enumerate(faces):
+        label = "FACE-ORIG" if idx == 0 else f"FACE-C{idx}"
+        draw.rectangle([x, face_bar_y, x + fim.width, face_bar_y + BAR], fill=(250, 244, 235))
+        draw.text((x + 12, face_bar_y + 8), f"{label}  [{shot}]", fill=(170, 70, 10), font=font)
+        canvas.paste(fim, (x, face_y))
+        x += fim.width + GAP
+    out.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out)
+    print("saved", out, canvas.size)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+============================================================
+
+run_one.py：
+"""走 ChatGPT 网页 image2 出一张图（A 生成婚纱 / B 精修换背景 通用）：
+   (可选开新对话/跳指定对话) → (可选上传图) → 填提示词 → (可选)发送 → 等出图 → 下载。
+
+通道：Playwright + CDP 挂接已登录的独立配置 Edge。
+  - 第一个参数填图片路径 = 上传该图（B 传客户原片；A 母版/每张传真人照当脸锚；逗号分隔可多图）。
+  - 第一个参数填 none / - = 不上传，只填词发送（A 系列扩展、同对话续接用）。
+  - 不带 --send = 只上传+填词+截图，便于先确认机制再消耗一次出图。
+
+会话规则（最高优先）：
+  默认 = 留在当前已打开的 chatgpt 对话里继续（自动选最近活跃页面）。
+  --new = 导航 chatgpt.com/ 根开新对话（新系列/新人物第一张用）。
+  --url <对话URL> = 跳到指定的已有对话里跑。
+  ⚠️ 未经用户当次明确发话，不许自动跑图、不许自动重做。
+
+运维：python run_one.py --probe = 对在线 ChatGPT 页做**活体 DOM 体检**（不发消息/不耗额度），
+  校验输入框/上传/发送等关键选择器仍在；ChatGPT 改版时用它定位失效点（离线 selftest 覆盖不到）。
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+
+# Windows 控制台默认 GBK，打印中文/emoji 会崩；强制 utf-8。
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+CDP = "http://127.0.0.1:9222"
+NEW_CHAT_URL = "https://chatgpt.com/"
+ROOT = Path(__file__).resolve().parent.parent
+# 产物不落 skill：默认走系统临时目录；c_batch 用 WBG_DEBUG_DIR + 传绝对 out 路径覆盖（out 绝对路径=直接写到那）。
+_TMP = Path(tempfile.gettempdir()) / "wedding-photo-ai"
+DEBUG_DIR = Path(os.environ.get("WBG_DEBUG_DIR") or (_TMP / "_debug"))
+GEN_DIR = _TMP / "_generated"
+DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+GEN_DIR.mkdir(parents=True, exist_ok=True)
+
+# 计时参数（按当前模型行为调，全部 env 可覆盖）：慢速 UNC 大 plate 上传不够就调大 WBG_UPLOAD_WAIT。
+UPLOAD_WAIT = int(os.environ.get("WBG_UPLOAD_WAIT", "8000"))     # 上传渲染兜底等待上限(ms)
+MIN_WAIT = int(os.environ.get("WBG_MIN_WAIT", "30"))            # 发送后前 N 秒一律不取图(防误抓锚图/旧图)
+POLL_DEADLINE = int(os.environ.get("WBG_POLL_DEADLINE", "600"))  # 轮询出图总上限(s)，image2 思考可达 3-5 分钟
+
+IMG_ACCEPT = "input[type='file'][accept*='image']"
+NO_IMG = {"none", "-", "--", "noimg"}
+
+# ChatGPT 网页 DOM 选择器（单一真源）：OpenAI 改版只需改这一处。
+# 离线 selftest 不碰浏览器、覆盖不到这些；用 `python run_one.py --probe` 对在线页做活体体检。
+PROMPT_SEL = "#prompt-textarea"
+SEND_SELS = [
+    "button[data-testid='send-button']",
+    "button[aria-label='Send prompt']",
+    "button[aria-label*='Send']",
+    "button[aria-label*='发送']",
+    "#composer-submit-button",
+]
+STOP_SELS = "button[data-testid='stop-button'], button[aria-label*='Stop'], button[aria-label*='停止']"
+# 发送前确认附件预览渲染数用：本地文件经 set_input_files 会先以 blob: 预览图渲染在 composer 里。
+ATTACH_SELS = ["main form img[src^='blob:']", "img[src^='blob:']", "[data-testid*='attachment'] img"]
+
+UPLOAD_EXTS = (".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".heic")
+
+
+def _is_upload_alt(alt: str) -> bool:
+    """上传附件的 alt 是文件名（如 ref.jpg）。"""
+    return (alt or "").strip().lower().endswith(UPLOAD_EXTS)
+
+
+def _looks_generated(alt: str) -> bool:
+    """这张 estuary 图是不是 image2 的生成结果（而非上传的人物/plate）。
+    生成图 alt 是一段非空描述文字：中文 UI＝「已生成图片…」、英文 UI＝「Generated image…」等；
+    上传附件 alt＝文件名(.jpg/.png…) 或空串。判据＝**非空 且 不是文件名**，与界面语言无关
+    （修早期只认中文「已生成图片」→ 英文界面永远抓不到、每次轮询超时 exit1 的硬依赖）。"""
+    a = (alt or "").strip()
+    return bool(a) and not _is_upload_alt(a)
+
+
+def latest_result_src(page):
+    """返回页面里最后一张**真正的生成图** src（estuary 内容图 + _looks_generated 的 alt）。
+    上传的人物/plate（alt=文件名或空串）会被排除；不依赖 UI 语言（中/英界面都识别）。"""
+    loc = page.locator("main img[alt]")
+    n = loc.count()
+    for i in range(n - 1, -1, -1):
+        s = loc.nth(i).get_attribute("src")
+        alt = loc.nth(i).get_attribute("alt") or ""
+        if not s or s.startswith("data:") or "backend-api/estuary/content" not in s:
+            continue
+        if _looks_generated(alt):
+            return s
+    return None
+
+
+def count_attachments(page):
+    """数 composer 里已渲染的附件预览缩略图，返回 (最大命中数, 选择器|None)。
+    选择器全程数到 0=无法确认（DOM/选择器变化），返回 (0, None)，调用方据此优雅降级、不硬卡。"""
+    for sel in ATTACH_SELS:
+        try:
+            c = page.locator(sel).count()
+        except Exception:
+            c = 0
+        if c:
+            return c, sel
+    return 0, None
+
+
+def wait_attachments(page, expected, budget_ms):
+    """轮询等附件预览渲染到 expected 张（替代裸等待）。返回 (best 命中数, 选择器|None)。
+    跟踪 best：blob 预览上传完成后可能切成后端 URL 而消失，取过程中的峰值，避免漏判。"""
+    waited, step, best, used = 0, 1000, 0, None
+    while True:
+        c, sel = count_attachments(page)
+        if c > best:
+            best, used = c, sel
+        if best >= expected or waited >= budget_ms:
+            return best, used
+        page.wait_for_timeout(step)
+        waited += step
+
+
+def probe() -> int:
+    """活体 DOM 体检（在线·不发消息·不出图·不耗额度）：连 CDP、找 chatgpt 页，校验关键选择器仍在。
+    ChatGPT 改版后用它快速定位是输入框/上传/发送哪个失效（而不是盲目 exit1/exit2）。"""
+    with sync_playwright() as p:
+        try:
+            browser = p.chromium.connect_over_cdp(CDP, timeout=15000)
+        except Exception as e:
+            print(f"❌ 连不上调试通道 {CDP}：{str(e)[:80]}\n   先跑 scripts\\start_edge.ps1 起通道。")
+            return 3
+        ctx = browser.contexts[0]
+        cg = [pg for pg in ctx.pages if "chatgpt.com" in (pg.url or "")]
+        if not cg:
+            print("❌ 没有打开的 chatgpt.com 页面（start_edge.ps1 会打开一个；或先登录）。")
+            return 3
+        page = cg[-1]
+        page.bring_to_front()
+        page.wait_for_timeout(1500)
+        print("PAGE:", page.url)
+        bad = []
+        for label, sel in [("输入框", PROMPT_SEL), ("文件上传", IMG_ACCEPT)]:
+            try:
+                hit = page.locator(sel).count() > 0
+            except Exception:
+                hit = False
+            print(f"  {'PASS' if hit else 'FAIL'}  {label}：{sel}")
+            if not hit:
+                bad.append(label)
+        send_ok = False
+        for sel in SEND_SELS:
+            try:
+                if page.locator(sel).count() > 0:
+                    send_ok = True
+                    print(f"  PASS  发送按钮：{sel}")
+                    break
+            except Exception:
+                pass
+        if not send_ok:
+            print("  WARN  发送按钮：SEND_SELS 均未命中（未聚焦/空输入时可能本就不渲染，发送时有兜底回车）")
+        if bad:
+            print(f"❌ DOM 体检失败：{', '.join(bad)} 选择器失效——ChatGPT 可能改版，按 run_one.py 顶部选择器块更新。")
+            return 3
+        print("✅ DOM 体检通过：关键选择器仍在。")
+        return 0
+
+
+def stable_baseline(page, tries=12, interval=1500):
+    """截 baseline 前等已有图片加载稳定，避免跳转对话后旧图没加载完
+    就截成 None/旧值，导致轮询时把页面上已有的上一张图误当新结果抓。
+    连续 3 次读到同一 src（含 None）视为稳定，返回该值。"""
+    prev = object()
+    same = 0
+    last = None
+    for _ in range(tries):
+        cur = latest_result_src(page)
+        last = cur
+        if cur == prev:
+            same += 1
+            if same >= 2:  # 连续 3 次相同
+                return cur
+        else:
+            same = 0
+        prev = cur
+        page.wait_for_timeout(interval)
+    return last
+
+
+def safe_shot(page, name):
+    try:
+        page.screenshot(path=str(DEBUG_DIR / name), timeout=8000)
+        print("SHOT", name)
+    except Exception as e:
+        print("（截图跳过：", str(e)[:60], "）")
+
+
+def main() -> int:
+    if "--probe" in sys.argv:
+        return probe()
+    do_send = "--send" in sys.argv
+    use_new = "--new" in sys.argv
+    target_url = None
+    if "--url" in sys.argv:
+        i = sys.argv.index("--url")
+        if i + 1 < len(sys.argv):
+            target_url = sys.argv[i + 1]
+    args = [a for a in sys.argv[1:] if not a.startswith("--") and a != target_url]
+    img_arg = args[0]
+    prompt = Path(args[1]).read_text(encoding="utf-8").strip()
+    out_name = args[2] if len(args) > 2 else "out.png"
+    do_upload = img_arg.strip().lower() not in NO_IMG
+    # 支持一次传多张参考图：逗号分隔（如 "a.png,b.png"）
+    img_files = [s.strip() for s in img_arg.split(",") if s.strip()] if do_upload else []
+    missing = [f for f in img_files if not Path(f).exists()]
+    if missing:
+        print("❌ 找不到要上传的图片：", "; ".join(missing))
+        return 3
+
+    with sync_playwright() as p:
+        browser = p.chromium.connect_over_cdp(CDP, timeout=15000)
+        ctx = browser.contexts[0]
+        cg = [pg for pg in ctx.pages if "chatgpt.com" in (pg.url or "")]
+        page = cg[-1] if cg else (ctx.pages[0] if ctx.pages else ctx.new_page())
+
+        if target_url:
+            print("跳到指定对话 → " + target_url)
+            page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(5000)
+        elif use_new:
+            print("开新系列对话 → " + NEW_CHAT_URL)
+            page.goto(NEW_CHAT_URL, wait_until="domcontentloaded", timeout=60000)
+            page.wait_for_timeout(5000)
+        else:
+            print("留在当前对话继续 → " + (page.url or "?"))
+            page.bring_to_front()
+            page.wait_for_timeout(1500)
+
+        # 截 baseline 前等已有图片加载稳定（修：--url 跳转对话后旧图未加载完
+        # 就截 baseline → 把已有的上一张误当新结果抓）。
+        baseline = stable_baseline(page)
+        print("baseline(已稳定):", (baseline or "无")[:80])
+
+        # 1) 上传图（B 传原片；A 母版/每张传脸锚；A 系列扩展传 none 跳过）
+        if do_upload:
+            page.locator(IMG_ACCEPT).first.set_input_files(img_files)
+            print("已提交上传：", img_files)
+            # 发送前校验：N 张附件都渲染出来再发。上传静默失败/慢 UNC 没传完就发 → 出成单图/文字图、白烧共用额度。
+            exp = len(img_files)
+            cnt, sel = wait_attachments(page, exp, UPLOAD_WAIT)
+            if sel is None:
+                print(f"  ⚠️ 未能确认附件渲染数（选择器/DOM 变化），按固定等待 {UPLOAD_WAIT}ms 兜底后发送")
+                page.wait_for_timeout(UPLOAD_WAIT)
+            elif cnt < exp:
+                msg = (f"附件只渲染了 {cnt}/{exp} 张（上传未完成/静默失败；慢 UNC 可调大 WBG_UPLOAD_WAIT）。"
+                       "双图缺一会出成单图/文字图、白烧共用额度。")
+                if os.environ.get("WBG_STRICT_UPLOAD", "1") != "0":
+                    print(f"❌ {msg} 已中止发送（exit3；设 WBG_STRICT_UPLOAD=0 可强行继续）。")
+                    return 3
+                print(f"  ⚠️ {msg} WBG_STRICT_UPLOAD=0，继续发送。")
+            else:
+                print(f"  ✅ 已确认 {cnt}/{exp} 张附件渲染（{sel}）")
+        else:
+            print("不上传图（系列扩展，靠对话上下文锁人）")
+
+        # 2) 填提示词
+        box = page.locator(PROMPT_SEL)
+        box.click()
+        box.fill(prompt)
+        page.wait_for_timeout(1000)
+        safe_shot(page, "before_send.png")
+
+        if not do_send:
+            print("未加 --send，停在发送前。确认无误后再带 --send 跑。")
+            return 0
+
+        # 3) 等上传完成并发送：优先点发送按钮（多套选择器，见顶部 SEND_SELS），再校验确实提交。
+        #    教训：图还在上传时 box.press('Enter') 会被吞、不提交，所以改成等按钮可用再点。
+        def find_send_btn():
+            for sel in SEND_SELS:
+                b = page.locator(sel).first
+                try:
+                    if b.count() and b.is_visible() and b.is_enabled():
+                        return b
+                except Exception:
+                    pass
+            return None
+
+        sent = False
+        for _ in range(40):  # 最多 ~60s 等上传完成 + 发送按钮可用
+            btn = find_send_btn()
+            if btn:
+                try:
+                    btn.click()
+                    sent = True
+                    break
+                except Exception:
+                    pass
+            page.wait_for_timeout(1500)
+        if not sent:
+            box.click()
+            box.press("Enter")  # 兜底
+        # 校验确实提交：输入框清空 或 出现「停止生成」按钮
+        page.wait_for_timeout(2500)
+        confirmed = False
+        for _ in range(8):
+            stop = page.locator(STOP_SELS)
+            try:
+                if stop.count() and stop.first.is_visible():
+                    confirmed = True
+                    break
+            except Exception:
+                pass
+            try:
+                if (box.inner_text() or "").strip() == "":
+                    confirmed = True
+                    break
+            except Exception:
+                pass
+            page.wait_for_timeout(1500)
+        safe_shot(page, "after_submit.png")
+        if not confirmed:
+            print("⚠️ 发送未确认提交，停下诊断（看 before_send.png / after_submit.png）。")
+            return 2
+        print("已确认提交，等待出图…")
+
+        # 4) 轮询等「不同于 baseline 的新图」稳定（image2 可能思考 3-5 分钟）
+        #    保险：真生成都 >40s，前 MIN_WAIT 秒一律不取图，防止误抓刚上传的锚图/旧图。
+        send_time = time.time()
+        last_src = None
+        stable = 0
+        deadline = time.time() + POLL_DEADLINE
+        result_src = None
+        while time.time() < deadline:
+            page.wait_for_timeout(6000)
+            if time.time() - send_time < MIN_WAIT:
+                print(f"  …生成中（前 {MIN_WAIT}s 不取图）")
+                continue
+            src = latest_result_src(page)
+            if src and "data:image" not in src and src != baseline:
+                if src == last_src:
+                    stable += 1
+                else:
+                    stable = 0
+                last_src = src
+                if stable >= 1:  # 连续两次同一 src 视为生成完成
+                    result_src = src
+                    break
+            print(f"  …等待中 newimg={'Y' if (src and src != baseline) else 'N'} stable={stable}")
+
+        safe_shot(page, "after_send.png")
+        if not result_src:
+            print("⚠️ 超时未拿到稳定新图，看 after_send.png 诊断。")
+            return 1
+
+        # 5) 用页面已登录上下文把图片抓成 base64 存盘
+        print("结果图 src:", result_src[:80])
+        b64 = page.evaluate(
+            """async (url) => {
+                const r = await fetch(url);
+                const b = await r.blob();
+                return await new Promise(res => {
+                    const fr = new FileReader();
+                    fr.onload = () => res(fr.result.split(',')[1]);
+                    fr.readAsDataURL(b);
+                });
+            }""",
+            result_src,
+        )
+        op = Path(out_name)
+        out_path = op if op.is_absolute() else (GEN_DIR / out_name)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(base64.b64decode(b64))
+        print("✅ 已保存：", out_path)
+    return 0
+
+
+if __name__ == "__main__":
+    # 退出码契约：0=成功 1=轮询超时(图可能已在页面,可 grab_last 补抓) 2=发送未确认(未耗额度,可重试)
+    # 3=硬错误(通道断/文件缺/页面结构变)——绝不能当超时去补抓，否则会把旧图当新结果。
+    try:
+        rc = main()
+    except SystemExit:
+        raise
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        print("❌ run_one 硬错误（通道断开/页面结构变化/文件问题），exit 3")
+        rc = 3
+    raise SystemExit(rc)
+
+
+============================================================
+
+scene_lib.py：
+"""scene_lib.py — 场景 plate 路径统一解析（外置到共享素材库）。
+
+设计：plate 像素不再随 skill 走，统一从共享库读取
+  <库根>/<theme>/<catalog.source>
+库根优先级：环境变量 WBG_LIBRARY_ROOT > config.yaml paths.libraries > 本地 scenes/（回退）。
+catalog.json（含 P1 打标）仍留在 skill 里，只是它的 source 字段指向库内原始文件名。
+对齐《完整方案》的库约定（主题库 = 库根下子目录），便于后续向 API 版无缝过渡。
+"""
+from __future__ import annotations
+import json
+import os
+from pathlib import Path
+
+try:
+    import yaml
+except Exception:
+    yaml = None
+
+ROOT = Path(__file__).resolve().parent.parent
+_CATALOG = ROOT / "scenes" / "catalog.json"
+
+_CFG: dict = {}
+_cfg_path = ROOT / "config.yaml"
+if yaml is not None and _cfg_path.exists():
+    try:
+        _CFG = yaml.safe_load(_cfg_path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        _CFG = {}
+
+
+def library_root() -> str:
+    """共享库根：env 优先 → config → 回退本地 scenes（兼容未外置）。"""
+    return (os.environ.get("WBG_LIBRARY_ROOT")
+            or (_CFG.get("paths") or {}).get("libraries")
+            or str(ROOT / "scenes"))
+
+
+def theme() -> str:
+    return (_CFG.get("scenes") or {}).get("theme", "")
+
+
+def output_root() -> str:
+    """成片交付根：env WBG_OUTPUT_ROOT > config paths.outputs(非空) > 默认 <当前工作目录>/output。
+    优秀 skill 设计：安装目录只读，成片落用户工作目录、不埋进 skill。"""
+    cfg = (_CFG.get("paths") or {}).get("outputs")
+    return (os.environ.get("WBG_OUTPUT_ROOT")
+            or (cfg if (cfg and str(cfg).strip()) else None)
+            or str(Path.cwd() / "output"))
+
+
+def library_label() -> str:
+    """素材库人类可读短名（命名用）：从 theme 去掉'素材…/-…'后缀，回退 theme。"""
+    t = theme() or ""
+    for sep in ("素材", "-"):
+        if sep in t:
+            return t.split(sep)[0] or t
+    return t
+
+
+def resolve_plate(entry: dict) -> Path:
+    """场景条目 → plate 绝对路径：优先共享库 <root>/<theme>/<source>，回退本地 scenes/<file>。"""
+    src = entry.get("source")
+    if src:
+        p = Path(library_root()) / theme() / src
+        if p.exists():
+            return p.resolve()
+    return (ROOT / "scenes" / entry.get("file", entry.get("id", "") + ".jpg")).resolve()
+
+
+def _catalog_index() -> dict:
+    try:
+        data = json.loads(_CATALOG.read_text(encoding="utf-8"))
+        items = data.get("scenes", data if isinstance(data, list) else [])
+        return {s["id"]: s for s in items}
+    except Exception:
+        return {}
+
+
+def resolve_plate_by_id(scene_id: str) -> Path | None:
+    """按场景 id 从 catalog 解析 plate 绝对路径（共享库优先）；找不到返回 None。"""
+    e = _catalog_index().get(scene_id)
+    return resolve_plate(e) if e else None
+
+
+def plate_record(scene_id: str) -> str | None:
+    """写进 manifest 的可读、机器无关记录：'<theme>/<source>'（库相对）。回退本地文件名。"""
+    e = _catalog_index().get(scene_id)
+    if not e:
+        return None
+    src = e.get("source")
+    if src:
+        return f"{theme()}/{src}"
+    return f"scenes/{e.get('file', scene_id + '.jpg')}"
+
+
+============================================================
+
+selftest.py：
+r"""工程自检（离线·不碰浏览器·不出图·不耗额度）：python selftest.py
+检查项：
+  ① 全部脚本可编译（py_compile）
+  ② 编码体检：.py/.json/模板.md 不得有 BOM；start_edge.ps1 必须有 BOM（PS5.1 无 BOM 中文会炸）
+  ③ catalog.json 数据完整性：id 唯一 / plate 文件在 / fits_shot 合法 / comp_prompt 非空且无光照天气词 / figure_anchor 数值
+  ④ match_scene 装配矩阵：双图版 4景别×3基调×2人数 + 文字版 4景别×2基调 → 无残留 {占位符}、PLATE 存在；
+     natural+文字版应明确报错（而不是误导性崩溃）
+  ⑤ c_batch 状态机干跑：合成客户 init→set→plan→prompt→失效回退→status，结束自动清理
+任何 FAIL → exit 1。run/qc/select 涉及浏览器与真图，不在本自检范围。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import py_compile
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "scripts"
+SCENES = ROOT / "scenes"
+CATALOG = SCENES / "catalog.json"
+TEMPLATES = ROOT / "templates"
+
+FAILS: list[str] = []
+
+# ---- --if-stale 缓存：skill 文件指纹未变且上次通过 → 跳过全量自检（别每次出图都全量跑） ----
+_FP_EXTS = {".py", ".md", ".json", ".ps1", ".yaml", ".yml"}
+
+
+def _fingerprint() -> str:
+    """skill 源文件(脚本/模板/场景元数据/配置/SKILL)的 路径+mtime+大小 指纹；任一改动即变。"""
+    h = hashlib.md5()
+    files = []
+    for r in (SCRIPTS, TEMPLATES, SCENES):
+        files += [p for p in r.rglob("*") if p.is_file() and p.suffix.lower() in _FP_EXTS
+                  and "__pycache__" not in p.parts]
+    files += [ROOT / "config.yaml", ROOT / "SKILL.md"]
+    for p in sorted(files, key=lambda x: str(x)):
+        try:
+            st = p.stat()
+            h.update(f"{p}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8"))
+        except Exception:
+            pass
+    return h.hexdigest()
+
+
+def _stamp_path() -> Path:
+    base = os.environ.get("WBG_WORK_DIR") or str(Path(tempfile.gettempdir()) / "wedding-photo-ai")
+    return Path(base) / "_selftest_stamp.json"
+
+
+def _stamp_fresh() -> bool:
+    try:
+        st = json.loads(_stamp_path().read_text(encoding="utf-8"))
+        return bool(st.get("passed")) and st.get("fp") == _fingerprint()
+    except Exception:
+        return False
+
+
+def _stamp_save_pass() -> None:
+    try:
+        p = _stamp_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"fp": _fingerprint(), "passed": True}), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def ok(msg: str) -> None:
+    print(f"  PASS  {msg}")
+
+
+def fail(msg: str) -> None:
+    FAILS.append(msg)
+    print(f"  FAIL  {msg}")
+
+
+def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", **kw)
+
+
+# ---------- ① 编译 ----------
+def check_compile():
+    print("① 脚本编译")
+    for p in sorted(SCRIPTS.glob("*.py")):
+        try:
+            py_compile.compile(str(p), doraise=True)
+            ok(p.name)
+        except Exception as e:
+            fail(f"{p.name} 编译失败：{e}")
+
+
+# ---------- ② BOM/编码 ----------
+def check_bom():
+    print("② 编码（BOM）")
+    no_bom = list(SCRIPTS.glob("*.py")) + [CATALOG] + list(TEMPLATES.glob("*.md"))
+    for p in no_bom:
+        if not p.exists():
+            continue
+        if p.read_bytes()[:3] == b"\xef\xbb\xbf":
+            fail(f"{p.relative_to(ROOT)} 带 BOM（json/py/模板必须无 BOM，会破坏解析/注入提示词）")
+        else:
+            ok(f"{p.relative_to(ROOT)} 无 BOM")
+    ps1 = SCRIPTS / "start_edge.ps1"
+    if ps1.exists():
+        if ps1.read_bytes()[:3] == b"\xef\xbb\xbf":
+            ok("start_edge.ps1 有 BOM（PS5.1 中文必需）")
+        else:
+            fail("start_edge.ps1 丢失 BOM —— PowerShell 5.1 会把中文注释当 ANSI 解析报 Missing closing '}'")
+
+
+# ---------- ③ catalog ----------
+LIGHT_WORDS = ["光", "阳", "夕", "晨", "霞", "雾", "黄昏", "日落", "晴天", "阴天"]
+VALID_SHOTS = {"full", "medium", "close", "closeup"}
+
+
+def check_catalog():
+    print("③ catalog.json 数据")
+    try:
+        data = json.loads(CATALOG.read_text(encoding="utf-8"))
+    except Exception as e:
+        fail(f"catalog.json 解析失败：{e}")
+        return
+    scenes = data.get("scenes", [])
+    ids = [s.get("id") for s in scenes]
+    if len(ids) != len(set(ids)):
+        fail("场景 id 有重复")
+    else:
+        ok(f"{len(ids)} 条场景，id 唯一")
+    cover = {k: 0 for k in VALID_SHOTS}
+    for s in scenes:
+        sid = s.get("id", "?")
+        f = SCENES / s.get("file", sid + ".jpg")
+        if not f.exists():
+            fail(f"{sid}: plate 文件缺失 {f.name}")
+        fits = s.get("fits_shot", [])
+        if not fits or not set(fits) <= VALID_SHOTS:
+            fail(f"{sid}: fits_shot 非法 {fits}")
+        for k in fits:
+            cover[k] += 1
+        comp = (s.get("comp_prompt") or "").strip()
+        if not comp:
+            fail(f"{sid}: comp_prompt 为空")
+        hit = [w for w in LIGHT_WORDS if w in comp]
+        if hit:
+            fail(f"{sid}: comp_prompt 残留光照/天气词 {hit}（会和统一基调块打架，建目录时要删）")
+        fa = s.get("figure_anchor") or {}
+        nums = list(fa.get("foot", [])) + list(fa.get("zone", [])) + [fa.get("ground_y", 0.5)]
+        if not all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in nums):
+            fail(f"{sid}: figure_anchor 数值越界 {fa}")
+        if not s.get("series"):
+            fail(f"{sid}: 缺 series（概念池）标签")
+    ok(f"景别覆盖 full={cover['full']} medium={cover['medium']} close={cover['close']} closeup={cover['closeup']}")
+    if cover["closeup"] < 3:
+        print("  NOTE  closeup 池较小（特写脸漂高发要多候选），扩库时优先补 field 类")
+
+
+# ---------- ④ 装配矩阵 ----------
+PLACEHOLDER = re.compile(r"\{[A-Z_]+\}")
+
+
+def check_assembly():
+    print("④ match_scene 装配矩阵")
+    tmp = Path(tempfile.mkdtemp(prefix="ws_selftest_"))
+    ms = str(SCRIPTS / "match_scene.py")
+    try:
+        n_ok = 0
+        for shot in ["full", "medium", "close", "closeup"]:
+            for key in ["natural", "warm", "overcast"]:
+                for subj in ["1", "2"]:
+                    out = tmp / f"ref_{shot}_{key}_{subj}.md"
+                    r = run([sys.executable, ms, "--ref", "--shot", shot, "--key", key,
+                             "--subjects", subj, "--out", str(out)])
+                    if r.returncode != 0:
+                        fail(f"双图 {shot}/{key}/{subj} 装配失败：{(r.stderr or r.stdout)[-150:]}")
+                        continue
+                    text = out.read_text(encoding="utf-8")
+                    left = PLACEHOLDER.findall(text)
+                    if left:
+                        fail(f"双图 {shot}/{key}/{subj} 残留占位符 {left}")
+                        continue
+                    m = re.search(r"^PLATE: (.+)$", r.stdout, re.M)
+                    if not m or not Path(m.group(1).strip()).exists():
+                        fail(f"双图 {shot}/{key}/{subj} PLATE 缺失或文件不存在")
+                        continue
+                    n_ok += 1
+        ok(f"双图版 24 组合：{n_ok}/24 通过") if n_ok == 24 else None
+        n_ok = 0
+        for shot in ["full", "medium", "close", "closeup"]:
+            for key in ["warm", "overcast"]:
+                out = tmp / f"txt_{shot}_{key}.md"
+                r = run([sys.executable, ms, "--shot", shot, "--key", key, "--out", str(out)])
+                if r.returncode != 0:
+                    fail(f"文字版 {shot}/{key} 装配失败：{(r.stderr or r.stdout)[-150:]}")
+                    continue
+                left = PLACEHOLDER.findall(out.read_text(encoding="utf-8"))
+                if left:
+                    fail(f"文字版 {shot}/{key} 残留占位符 {left}")
+                    continue
+                n_ok += 1
+        ok(f"文字版 8 组合：{n_ok}/8 通过") if n_ok == 8 else None
+        r = run([sys.executable, ms, "--shot", "full"])  # 默认 natural + 文字版 → 必须明确报错
+        if r.returncode != 0 and "natural" in (r.stderr + r.stdout):
+            ok("natural+文字版：明确报错引导（非误导性崩溃）")
+        else:
+            fail("natural+文字版没有按预期报错（默认参数矛盾防护失效）")
+        r = run([sys.executable, ms, "--rank-only", "--shot", "full", "--series", "bbsh"])
+        full_ids = r.stdout.split()
+        if r.returncode == 0 and full_ids:
+            ok(f"rank-only 正常（full 候选 {len(full_ids)} 个）")
+        else:
+            fail("rank-only 无输出")
+
+        # ④c 景别层级（宽借窄/窄不撑宽/原生优先）——照 ④b 范式用合成探针 catalog，不押生产 ID
+        # （生产库洗牌/精简时不该误伤本逻辑用例）。
+        hier = {"scenes": [
+            {"id": "_wide", "file": "_wide.jpg", "series": "_hier", "composition": "long_path_Scurve",
+             "has_foreground_path": True, "fits_shot": ["full"], "comp_prompt": "x",
+             "figure_anchor": {"foot": [0.5, 0.9], "zone": [0.3, 0.5, 0.7, 0.95], "ground_y": 0.9, "max_shot": "full"}},
+            {"id": "_narrow", "file": "_narrow.jpg", "series": "_hier", "composition": "dense_field",
+             "has_foreground_path": False, "fits_shot": ["closeup", "close", "medium"], "comp_prompt": "x",
+             "figure_anchor": {"foot": [0.5, 0.95], "zone": [0.2, 0.55, 0.8, 0.99], "ground_y": 0.95, "max_shot": "medium"}},
+        ]}
+        hierp = tmp / "catalog_hier.json"
+        hierp.write_text(json.dumps(hier, ensure_ascii=False), encoding="utf-8")
+        f_ids = run([sys.executable, ms, "--rank-only", "--shot", "full",
+                     "--series", "_hier", "--catalog", str(hierp)]).stdout.split()
+        c_ids = run([sys.executable, ms, "--rank-only", "--shot", "closeup",
+                     "--series", "_hier", "--catalog", str(hierp)]).stdout.split()
+        # 1) 窄图不撑全身：全身池只有 _wide
+        ok("④c 窄→宽阻断：窄图不进全身池") if f_ids == ["_wide"] \
+            else fail(f"④c 窄→宽阻断失败（full 池={f_ids}）")
+        # 2) 宽图可借给特写：特写池含 _wide 且比全身池大
+        ok(f"④c 宽→窄复用：特写池纳入借来的全身图，{len(f_ids)}→{len(c_ids)}") \
+            if ("_wide" in c_ids and len(c_ids) > len(f_ids)) else fail(f"④c 宽→窄复用失败（closeup 池={c_ids}）")
+        # 3) 原生景别优先：特写里原生 _narrow 排在借来的 _wide 之前
+        ok("④c 原生景别优先：特写里 _narrow 排在借来的 _wide 之前") \
+            if ("_narrow" in c_ids and "_wide" in c_ids and c_ids.index("_narrow") < c_ids.index("_wide")) \
+            else fail(f"④c 原生优先失效（closeup 池={c_ids}）")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------- ⑤ c_batch 状态机 ----------
+def check_cbatch():
+    print("⑤ c_batch 状态机干跑（合成客户 _selftest·隔离临时工作区，产物不落 skill）")
+    from PIL import Image
+    client = "_selftest"
+    cb = str(SCRIPTS / "c_batch.py")
+    base = Path(tempfile.mkdtemp(prefix="ws_cbatch_"))   # 隔离的 WBG_WORK_DIR（中间产物不落 skill）
+    srcdir = Path(tempfile.mkdtemp(prefix="ws_src_"))     # 模拟用户的原片文件夹
+    old_wd = os.environ.get("WBG_WORK_DIR")
+    os.environ["WBG_WORK_DIR"] = str(base)
+    work = base / client
+    man = work / "manifest.json"
+
+    def cleanup():
+        os.environ.pop("WBG_WORK_DIR", None)
+        if old_wd is not None:
+            os.environ["WBG_WORK_DIR"] = old_wd
+        shutil.rmtree(base, ignore_errors=True)
+        shutil.rmtree(srcdir, ignore_errors=True)
+
+    try:
+        for i, c in enumerate([(200, 60, 60), (60, 200, 60), (60, 60, 200)], 1):
+            Image.new("RGB", (40, 60), c).save(srcdir / f"p{i}.jpg")
+
+        r = run([sys.executable, cb, "init", client, "--from", str(srcdir)])
+        if r.returncode == 0 and man.exists():
+            ok("init --from 建账（落临时工作区，不落 skill）")
+        else:
+            fail(f"init 失败：{(r.stderr or r.stdout)[-150:]}")
+            return
+        if (ROOT / "jobs" / client).exists() or (ROOT / "input" / client).exists():
+            fail("产物落进了 skill/jobs 或 skill/input（应只在临时工作区）")
+        else:
+            ok("产物不落 skill：_selftest 未在 skill/jobs、skill/input 留痕")
+        run([sys.executable, cb, "set", client, "--series", "bbsh"])
+        run([sys.executable, cb, "set", client, "--no", "01", "--shot", "full", "--subjects", "2",
+             "--attrs", '{"has_train":true,"open_space":"right","view_angle":"eye"}'])
+        run([sys.executable, cb, "set", client, "--no", "02", "--shot", "medium", "--subjects", "1"])
+        run([sys.executable, cb, "set", client, "--no", "03", "--shot", "closeup", "--subjects", "1"])
+
+        r = run([sys.executable, cb, "set", client, "--no", "02", "--scene", "不存在的场景id"])
+        ok("set --scene 拦截非法场景 id") if r.returncode != 0 else fail("set --scene 没拦住非法场景 id")
+
+        r = run([sys.executable, cb, "plan", client])
+        d = json.loads(man.read_text(encoding="utf-8"))
+        if r.returncode == 0 and all(j["scene"] for j in d["jobs"]):
+            scs = [j["scene"] for j in d["jobs"]]
+            ok(f"plan 自动选景（{', '.join(scs)}）" + ("·已排重" if len(set(scs)) == len(scs) else ""))
+        else:
+            fail(f"plan 失败：{(r.stderr or r.stdout)[-150:]}")
+
+        r = run([sys.executable, cb, "prompt", client])
+        d = json.loads(man.read_text(encoding="utf-8"))
+        if r.returncode == 0 and all(j["status"] == "prompted" for j in d["jobs"]):
+            ok("prompt 全部装配 → prompted")
+        else:
+            fail(f"prompt 失败：{(r.stderr or r.stdout)[-200:]}")
+        for j in d["jobs"]:
+            ptxt = (work / j["prompt"]).read_text(encoding="utf-8") if j.get("prompt") else ""
+            left = PLACEHOLDER.findall(ptxt)
+            if left or not ptxt:
+                fail(f"单子 {j['no']} 提示词异常（占位符 {left}）")
+            if not j.get("scene_file") or not (ROOT / j["scene_file"]).exists():
+                fail(f"单子 {j['no']} scene_file 缺失：{j.get('scene_file')}")
+
+        # prompted 改 shot 两个方向（景别层级）：提示词必失效回 pending；场景按"宽可服务窄"决定保留/清空
+        before = json.loads(man.read_text(encoding="utf-8"))["jobs"][0]["scene"]
+        run([sys.executable, cb, "set", client, "--no", "01", "--shot", "medium"])
+        j1 = json.loads(man.read_text(encoding="utf-8"))["jobs"][0]
+        if j1["status"] == "pending" and not j1["prompt"] and before and j1["scene"] == before:
+            ok("改 shot 宽→窄：作废提示词回 pending、宽场景保留可服务窄景别（系列感）")
+        else:
+            fail(f"宽→窄应保留场景却异常（status={j1['status']} prompt={j1['prompt']} scene={j1['scene']} 期望={before}）")
+        run([sys.executable, cb, "set", client, "--no", "03", "--scene", "bbsh_field04"])
+        run([sys.executable, cb, "set", client, "--no", "03", "--shot", "full"])
+        j3 = json.loads(man.read_text(encoding="utf-8"))["jobs"][2]
+        if j3["status"] == "pending" and not j3["scene"]:
+            ok("改 shot 窄→宽：窄场景撑不起全身 → 清空待重选")
+        else:
+            fail(f"窄→宽应清空场景却没清（status={j3['status']} scene={j3['scene']}）")
+
+        r = run([sys.executable, cb, "status", client])
+        ok("status 可渲染") if r.returncode == 0 else fail("status 渲染失败")
+
+        # #1+#2：relaxed + 两单同场景 → 第2单提示词追加'换构图'句、第1单不加
+        run([sys.executable, cb, "set", client, "--reuse", "relaxed"])
+        run([sys.executable, cb, "set", client, "--no", "01", "--shot", "closeup", "--scene", "bbsh_field04"])
+        run([sys.executable, cb, "set", client, "--no", "02", "--shot", "closeup", "--scene", "bbsh_field04"])
+        run([sys.executable, cb, "prompt", client])
+        dd = json.loads(man.read_text(encoding="utf-8"))
+        jp = {j["no"]: j for j in dd["jobs"]}
+        TAG = "同场景·换构图"
+        t1 = (work / jp["01"]["prompt"]).read_text(encoding="utf-8") if jp["01"].get("prompt") else ""
+        t2 = (work / jp["02"]["prompt"]).read_text(encoding="utf-8") if jp["02"].get("prompt") else ""
+        if TAG in t2 and TAG not in t1:
+            ok("#1+#2 复用即变构图：同场景第2单加换构图句、第1单不加")
+        else:
+            fail(f"#2 复用变构图异常（第1单含={TAG in t1} 第2单含={TAG in t2}）")
+    finally:
+        cleanup()
+
+
+def check_decouple():
+    """四轴拆开·沙滩探针：用临时 catalog+配置卡(beach)装配，验证场景词完全来自配置卡。
+    反向：不得含 草地/草坪/花瓣/花径(及花丛/三叶草)；正向：必须含注入的 沙滩/海(防占位符填空假绿)。"""
+    print("④b 四轴拆开·沙滩探针(正反双断言)")
+    import tempfile, json as _json
+    tmp = Path(tempfile.mkdtemp(prefix="ws_probe_"))
+    ms = str(SCRIPTS / "match_scene.py")
+    GRASS = ["草地", "草坪", "花瓣", "花径", "花丛", "三叶草"]
+    BEACH = ["沙滩", "海"]
+    try:
+        real = json.loads(CATALOG.read_text(encoding="utf-8"))
+        probe_scene = {
+            "id": "_probe01", "file": "_probe01.jpg", "series": "_probe",
+            "composition": "beach", "fits_shot": ["full", "medium", "close", "closeup"],
+            "has_foreground_path": False, "has_fg_elements": True, "view_angle": "eye",
+            "comp_prompt": "开阔海滩、湿润沙面与海平线、礁石点缀",
+            "figure_anchor": {"foot": [0.5, 0.9], "zone": [0.3, 0.5, 0.7, 0.95], "ground_y": 0.9, "max_shot": "full"},
+        }
+        cat = dict(real); cat["scenes"] = real.get("scenes", []) + [probe_scene]
+        catp = tmp / "catalog_probe.json"; catp.write_text(_json.dumps(cat, ensure_ascii=False), encoding="utf-8")
+        prof = {"_probe": {
+            "scene_label": "黄昏海滩外景", "scene_structure": "海平线、沙滩纹理、礁石与浪花的空间结构",
+            "ground_feat": "沙滩/浪线", "ground_feat2": "沙滩或礁石", "color_anchor": "暖金沙色与海蓝",
+            "scene_area": "沙滩", "scene_elements": "沙滩与浪花", "overcast_color": "沙滩的清新固有色",
+            "overcast_color2": "海色与天光", "dof_scene_full": "海面与远景", "dof_scene_medium": "沙滩海浪",
+            "placement_full": "让人物站在湿润沙滩上、拖尾铺在沙面、身后是开阔海平线",
+            "placement_medium": "让人物处在沙滩海浪环境中、画面下半部由沙滩与浪花柔和填充",
+            "occlusion_fg": "浪花泡沫", "default_key": "warm",
+        }}
+        profp = tmp / "profiles_probe.json"; profp.write_text(_json.dumps(prof, ensure_ascii=False), encoding="utf-8")
+        combined = ""
+        for shot, key in [("full", "natural"), ("full", "warm"), ("full", "overcast"), ("medium", "natural")]:
+            out = tmp / f"probe_{shot}_{key}.md"
+            r = run([sys.executable, ms, "--ref", "--shot", shot, "--key", key, "--subjects", "2",
+                     "--series", "_probe", "--scene", "_probe01",
+                     "--catalog", str(catp), "--profiles", str(profp), "--out", str(out)])
+            if r.returncode != 0 or not out.exists():
+                fail(f"沙滩探针 {shot}/{key} 装配失败：{(r.stderr or r.stdout)[-150:]}"); return
+            combined += out.read_text(encoding="utf-8") + "\n"
+        leaked = [w for w in GRASS if w in combined]
+        fail(f"反向断言失败：沙滩探针仍含草坪词 {leaked}（模板/占位符没填干净）") if leaked \
+            else ok("反向断言：沙滩探针不含 草地/草坪/花瓣/花径(及花丛/三叶草)")
+        missing = [w for w in BEACH if w not in combined]
+        fail(f"正向断言失败：沙滩探针缺注入词 {missing}（占位符填空→假绿风险）") if missing \
+            else ok("正向断言：沙滩探针含配置卡注入的 沙滩/海")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def check_shot_blind():
+    """⑥ attr_score 景别感知 + 原生优先：拖尾(has_train)只在 full 计分，且原生景别压过属性分。
+    回归 SKILL 'medium 别套 path'——防 has_train 把花径全身图顶进 medium/close/closeup。"""
+    print("⑥ attr_score 景别感知（has_train 仅 full 计分 + medium 不选 path 图）")
+    sys.path.insert(0, str(SCRIPTS))
+    import importlib
+    cb = importlib.import_module("c_batch")
+    # 1) 纯函数：拖尾只在 full 拉开分（花径+2/散花-2），窄景别一律 0
+    a, tp, fp = {"has_train": True}, {"supports_train": True}, {"supports_train": False}
+    pure_ok = (cb.attr_score(a, tp, "full") == 2 and cb.attr_score(a, fp, "full") == -2
+               and all(cb.attr_score(a, tp, s) == 0 and cb.attr_score(a, fp, s) == 0
+                       for s in ("medium", "close", "closeup")))
+    ok("attr_score：has_train 仅 full 计分、窄景别清零") if pure_ok \
+        else fail("attr_score 景别感知失效（has_train 在窄景别仍计分→会把 path 图顶进窄景别）")
+    # 2) 集成：medium + has_train 跑真实 catalog 的 auto_pick_scene，选中的必须不是 path 图（属性断言、不押 ID）
+    cat = cb.load_catalog()
+    d = {"series": "bbsh", "reuse_policy": "relaxed",
+         "jobs": [{"no": "01", "shot": "medium", "scene": None,
+                   "attrs": {"has_train": True, "view_angle": "eye"}}]}
+    pick, why = cb.auto_pick_scene(d, d["jobs"][0], cat)
+    if pick and not cat.get(pick, {}).get("has_foreground_path", False):
+        ok(f"medium+has_train 选中原生非 path 图 {pick}（{why}）")
+    else:
+        fail(f"medium+has_train 选中了 path 图 {pick}（has_foreground_path=True）——景别盲未修好")
+
+
+def main() -> int:
+    # --if-stale：skill 文件自上次通过未变 → 秒过（每次 /wedding-photo-ai 启动用它，改了 skill 才全量跑）
+    if "--if-stale" in sys.argv and _stamp_fresh():
+        print("✅ selftest 跳过：skill 文件自上次通过未变（--if-stale；改 skill 后会自动重跑）")
+        return 0
+    print(f"=== wedding-photo-ai 工程自检 @ {ROOT} ===")
+    check_compile()
+    check_bom()
+    check_catalog()
+    check_assembly()
+    check_decouple()
+    check_cbatch()
+    check_shot_blind()
+    print("=" * 46)
+    if FAILS:
+        print(f"❌ {len(FAILS)} 项 FAIL：")
+        for f in FAILS:
+            print("  -", f)
+        return 1
+    _stamp_save_pass()   # 通过才记指纹，供下次 --if-stale 跳过
+    print("✅ 全部通过")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+============================================================
+
+start_edge.ps1：
+﻿# 起出图通道：机器级共享 profile 的 Edge + 9222 调试端口 + 打开 ChatGPT。
+# profile 固定在机器级目录（不随 skill 文件夹走），所以不管从哪个目录/哪份 skill 拷贝调用，
+# 都复用同一份登录态——每台机器只需登录一次 ChatGPT。覆盖位置：设环境变量 WBG_EDGE_PROFILE。
+$ErrorActionPreference = "Stop"
+
+# 1) 通道已在运行就直接复用（避免每次重开浏览器/重复窗口/重复登录）
+try {
+    $r = Invoke-WebRequest "http://127.0.0.1:9222/json/version" -UseBasicParsing -TimeoutSec 2
+    if ($r.StatusCode -eq 200) {
+        Write-Host "通道已在运行（9222 活），直接复用，无需重开浏览器或登录。"
+        return
+    }
+} catch { }
+
+# 2) 机器级共享 profile（跨目录/跨 skill 拷贝共用一份登录态）；WBG_EDGE_PROFILE 可覆盖
+$profileDir = $env:WBG_EDGE_PROFILE
+if (-not $profileDir) { $profileDir = Join-Path $env:LOCALAPPDATA "wedding-photo-ai\edge_profile" }
+if (-not (Test-Path $profileDir)) { New-Item -ItemType Directory -Path $profileDir -Force | Out-Null }
+
+# 3) Edge 可执行路径（默认安装位置；不同请改这里）
+$edge = "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+if (-not (Test-Path $edge)) { $edge = "C:\Program Files\Microsoft\Edge\Application\msedge.exe" }
+if (-not (Test-Path $edge)) {
+    Write-Error "找不到 msedge.exe，请确认已装 Microsoft Edge，或手动改本脚本里的 `$edge 路径。"
+}
+
+Start-Process $edge -ArgumentList @(
+    "--remote-debugging-port=9222",
+    "--user-data-dir=$profileDir",
+    "--new-window",
+    "https://chatgpt.com/"
+)
+Write-Host "已启动 Edge（调试端口 9222，共享 profile=$profileDir）。"
+Write-Host "首次需在弹出窗口登录 ChatGPT；之后本机所有目录/拷贝复用同一登录态，不再重复登录。"
+Write-Host "验证通道： Invoke-WebRequest http://127.0.0.1:9222/json/version"
+
+
+============================================================
+

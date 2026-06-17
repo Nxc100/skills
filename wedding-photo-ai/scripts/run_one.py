@@ -11,12 +11,17 @@
   --new = 导航 chatgpt.com/ 根开新对话（新系列/新人物第一张用）。
   --url <对话URL> = 跳到指定的已有对话里跑。
   ⚠️ 未经用户当次明确发话，不许自动跑图、不许自动重做。
+
+运维：python run_one.py --probe = 对在线 ChatGPT 页做**活体 DOM 体检**（不发消息/不耗额度），
+  校验输入框/上传/发送等关键选择器仍在；ChatGPT 改版时用它定位失效点（离线 selftest 覆盖不到）。
 """
 
 from __future__ import annotations
 
 import base64
+import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -31,26 +36,55 @@ except Exception:
 CDP = "http://127.0.0.1:9222"
 NEW_CHAT_URL = "https://chatgpt.com/"
 ROOT = Path(__file__).resolve().parent.parent
-DEBUG_DIR = ROOT / "output" / "_debug"
-GEN_DIR = ROOT / "output" / "generated"
+# 产物不落 skill：默认走系统临时目录；c_batch 用 WBG_DEBUG_DIR + 传绝对 out 路径覆盖（out 绝对路径=直接写到那）。
+_TMP = Path(tempfile.gettempdir()) / "wedding-photo-ai"
+DEBUG_DIR = Path(os.environ.get("WBG_DEBUG_DIR") or (_TMP / "_debug"))
+GEN_DIR = _TMP / "_generated"
 DEBUG_DIR.mkdir(parents=True, exist_ok=True)
 GEN_DIR.mkdir(parents=True, exist_ok=True)
 
+# 计时参数（按当前模型行为调，全部 env 可覆盖）：慢速 UNC 大 plate 上传不够就调大 WBG_UPLOAD_WAIT。
+UPLOAD_WAIT = int(os.environ.get("WBG_UPLOAD_WAIT", "8000"))     # 上传渲染兜底等待上限(ms)
+MIN_WAIT = int(os.environ.get("WBG_MIN_WAIT", "30"))            # 发送后前 N 秒一律不取图(防误抓锚图/旧图)
+POLL_DEADLINE = int(os.environ.get("WBG_POLL_DEADLINE", "600"))  # 轮询出图总上限(s)，image2 思考可达 3-5 分钟
+
 IMG_ACCEPT = "input[type='file'][accept*='image']"
 NO_IMG = {"none", "-", "--", "noimg"}
+
+# ChatGPT 网页 DOM 选择器（单一真源）：OpenAI 改版只需改这一处。
+# 离线 selftest 不碰浏览器、覆盖不到这些；用 `python run_one.py --probe` 对在线页做活体体检。
+PROMPT_SEL = "#prompt-textarea"
+SEND_SELS = [
+    "button[data-testid='send-button']",
+    "button[aria-label='Send prompt']",
+    "button[aria-label*='Send']",
+    "button[aria-label*='发送']",
+    "#composer-submit-button",
+]
+STOP_SELS = "button[data-testid='stop-button'], button[aria-label*='Stop'], button[aria-label*='停止']"
+# 发送前确认附件预览渲染数用：本地文件经 set_input_files 会先以 blob: 预览图渲染在 composer 里。
+ATTACH_SELS = ["main form img[src^='blob:']", "img[src^='blob:']", "[data-testid*='attachment'] img"]
 
 UPLOAD_EXTS = (".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".heic")
 
 
 def _is_upload_alt(alt: str) -> bool:
-    """上传图 alt 是文件名（如 ref.jpg）；生成图 alt 以「已生成图片」开头。"""
-    a = (alt or "").strip().lower()
-    return a.endswith(UPLOAD_EXTS)
+    """上传附件的 alt 是文件名（如 ref.jpg）。"""
+    return (alt or "").strip().lower().endswith(UPLOAD_EXTS)
+
+
+def _looks_generated(alt: str) -> bool:
+    """这张 estuary 图是不是 image2 的生成结果（而非上传的人物/plate）。
+    生成图 alt 是一段非空描述文字：中文 UI＝「已生成图片…」、英文 UI＝「Generated image…」等；
+    上传附件 alt＝文件名(.jpg/.png…) 或空串。判据＝**非空 且 不是文件名**，与界面语言无关
+    （修早期只认中文「已生成图片」→ 英文界面永远抓不到、每次轮询超时 exit1 的硬依赖）。"""
+    a = (alt or "").strip()
+    return bool(a) and not _is_upload_alt(a)
 
 
 def latest_result_src(page):
-    """返回页面里最后一张**真正的生成图** src。
-    只认 alt 以「已生成图片」开头的（上传的附件 alt 是空串或文件名，会被排除）。"""
+    """返回页面里最后一张**真正的生成图** src（estuary 内容图 + _looks_generated 的 alt）。
+    上传的人物/plate（alt=文件名或空串）会被排除；不依赖 UI 语言（中/英界面都识别）。"""
     loc = page.locator("main img[alt]")
     n = loc.count()
     for i in range(n - 1, -1, -1):
@@ -58,9 +92,81 @@ def latest_result_src(page):
         alt = loc.nth(i).get_attribute("alt") or ""
         if not s or s.startswith("data:") or "backend-api/estuary/content" not in s:
             continue
-        if alt.startswith("已生成图片"):
+        if _looks_generated(alt):
             return s
     return None
+
+
+def count_attachments(page):
+    """数 composer 里已渲染的附件预览缩略图，返回 (最大命中数, 选择器|None)。
+    选择器全程数到 0=无法确认（DOM/选择器变化），返回 (0, None)，调用方据此优雅降级、不硬卡。"""
+    for sel in ATTACH_SELS:
+        try:
+            c = page.locator(sel).count()
+        except Exception:
+            c = 0
+        if c:
+            return c, sel
+    return 0, None
+
+
+def wait_attachments(page, expected, budget_ms):
+    """轮询等附件预览渲染到 expected 张（替代裸等待）。返回 (best 命中数, 选择器|None)。
+    跟踪 best：blob 预览上传完成后可能切成后端 URL 而消失，取过程中的峰值，避免漏判。"""
+    waited, step, best, used = 0, 1000, 0, None
+    while True:
+        c, sel = count_attachments(page)
+        if c > best:
+            best, used = c, sel
+        if best >= expected or waited >= budget_ms:
+            return best, used
+        page.wait_for_timeout(step)
+        waited += step
+
+
+def probe() -> int:
+    """活体 DOM 体检（在线·不发消息·不出图·不耗额度）：连 CDP、找 chatgpt 页，校验关键选择器仍在。
+    ChatGPT 改版后用它快速定位是输入框/上传/发送哪个失效（而不是盲目 exit1/exit2）。"""
+    with sync_playwright() as p:
+        try:
+            browser = p.chromium.connect_over_cdp(CDP, timeout=15000)
+        except Exception as e:
+            print(f"❌ 连不上调试通道 {CDP}：{str(e)[:80]}\n   先跑 scripts\\start_edge.ps1 起通道。")
+            return 3
+        ctx = browser.contexts[0]
+        cg = [pg for pg in ctx.pages if "chatgpt.com" in (pg.url or "")]
+        if not cg:
+            print("❌ 没有打开的 chatgpt.com 页面（start_edge.ps1 会打开一个；或先登录）。")
+            return 3
+        page = cg[-1]
+        page.bring_to_front()
+        page.wait_for_timeout(1500)
+        print("PAGE:", page.url)
+        bad = []
+        for label, sel in [("输入框", PROMPT_SEL), ("文件上传", IMG_ACCEPT)]:
+            try:
+                hit = page.locator(sel).count() > 0
+            except Exception:
+                hit = False
+            print(f"  {'PASS' if hit else 'FAIL'}  {label}：{sel}")
+            if not hit:
+                bad.append(label)
+        send_ok = False
+        for sel in SEND_SELS:
+            try:
+                if page.locator(sel).count() > 0:
+                    send_ok = True
+                    print(f"  PASS  发送按钮：{sel}")
+                    break
+            except Exception:
+                pass
+        if not send_ok:
+            print("  WARN  发送按钮：SEND_SELS 均未命中（未聚焦/空输入时可能本就不渲染，发送时有兜底回车）")
+        if bad:
+            print(f"❌ DOM 体检失败：{', '.join(bad)} 选择器失效——ChatGPT 可能改版，按 run_one.py 顶部选择器块更新。")
+            return 3
+        print("✅ DOM 体检通过：关键选择器仍在。")
+        return 0
 
 
 def stable_baseline(page, tries=12, interval=1500):
@@ -93,6 +199,8 @@ def safe_shot(page, name):
 
 
 def main() -> int:
+    if "--probe" in sys.argv:
+        return probe()
     do_send = "--send" in sys.argv
     use_new = "--new" in sys.argv
     target_url = None
@@ -107,6 +215,10 @@ def main() -> int:
     do_upload = img_arg.strip().lower() not in NO_IMG
     # 支持一次传多张参考图：逗号分隔（如 "a.png,b.png"）
     img_files = [s.strip() for s in img_arg.split(",") if s.strip()] if do_upload else []
+    missing = [f for f in img_files if not Path(f).exists()]
+    if missing:
+        print("❌ 找不到要上传的图片：", "; ".join(missing))
+        return 3
 
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(CDP, timeout=15000)
@@ -136,12 +248,26 @@ def main() -> int:
         if do_upload:
             page.locator(IMG_ACCEPT).first.set_input_files(img_files)
             print("已提交上传：", img_files)
-            page.wait_for_timeout(8000)  # 多张/大图上传留足时间
+            # 发送前校验：N 张附件都渲染出来再发。上传静默失败/慢 UNC 没传完就发 → 出成单图/文字图、白烧共用额度。
+            exp = len(img_files)
+            cnt, sel = wait_attachments(page, exp, UPLOAD_WAIT)
+            if sel is None:
+                print(f"  ⚠️ 未能确认附件渲染数（选择器/DOM 变化），按固定等待 {UPLOAD_WAIT}ms 兜底后发送")
+                page.wait_for_timeout(UPLOAD_WAIT)
+            elif cnt < exp:
+                msg = (f"附件只渲染了 {cnt}/{exp} 张（上传未完成/静默失败；慢 UNC 可调大 WBG_UPLOAD_WAIT）。"
+                       "双图缺一会出成单图/文字图、白烧共用额度。")
+                if os.environ.get("WBG_STRICT_UPLOAD", "1") != "0":
+                    print(f"❌ {msg} 已中止发送（exit3；设 WBG_STRICT_UPLOAD=0 可强行继续）。")
+                    return 3
+                print(f"  ⚠️ {msg} WBG_STRICT_UPLOAD=0，继续发送。")
+            else:
+                print(f"  ✅ 已确认 {cnt}/{exp} 张附件渲染（{sel}）")
         else:
             print("不上传图（系列扩展，靠对话上下文锁人）")
 
         # 2) 填提示词
-        box = page.locator("#prompt-textarea")
+        box = page.locator(PROMPT_SEL)
         box.click()
         box.fill(prompt)
         page.wait_for_timeout(1000)
@@ -151,18 +277,10 @@ def main() -> int:
             print("未加 --send，停在发送前。确认无误后再带 --send 跑。")
             return 0
 
-        # 3) 等上传完成并发送：优先点发送按钮（多套选择器），再校验确实提交。
+        # 3) 等上传完成并发送：优先点发送按钮（多套选择器，见顶部 SEND_SELS），再校验确实提交。
         #    教训：图还在上传时 box.press('Enter') 会被吞、不提交，所以改成等按钮可用再点。
-        send_sels = [
-            "button[data-testid='send-button']",
-            "button[aria-label='Send prompt']",
-            "button[aria-label*='Send']",
-            "button[aria-label*='发送']",
-            "#composer-submit-button",
-        ]
-
         def find_send_btn():
-            for sel in send_sels:
+            for sel in SEND_SELS:
                 b = page.locator(sel).first
                 try:
                     if b.count() and b.is_visible() and b.is_enabled():
@@ -189,9 +307,7 @@ def main() -> int:
         page.wait_for_timeout(2500)
         confirmed = False
         for _ in range(8):
-            stop = page.locator(
-                "button[data-testid='stop-button'], button[aria-label*='Stop'], button[aria-label*='停止']"
-            )
+            stop = page.locator(STOP_SELS)
             try:
                 if stop.count() and stop.first.is_visible():
                     confirmed = True
@@ -214,27 +330,31 @@ def main() -> int:
         # 4) 轮询等「不同于 baseline 的新图」稳定（image2 可能思考 3-5 分钟）
         #    保险：真生成都 >40s，前 MIN_WAIT 秒一律不取图，防止误抓刚上传的锚图/旧图。
         send_time = time.time()
-        MIN_WAIT = 30
         last_src = None
         stable = 0
-        deadline = time.time() + 600
+        deadline = time.time() + POLL_DEADLINE
         result_src = None
+        last_beat = 0.0
+        last_state = None
         while time.time() < deadline:
             page.wait_for_timeout(6000)
-            if time.time() - send_time < MIN_WAIT:
-                print(f"  …生成中（前 {MIN_WAIT}s 不取图）")
-                continue
+            elapsed = int(time.time() - send_time)
+            if elapsed < MIN_WAIT:
+                continue  # 前 MIN_WAIT 秒不取图、也不刷屏
             src = latest_result_src(page)
-            if src and "data:image" not in src and src != baseline:
-                if src == last_src:
-                    stable += 1
-                else:
-                    stable = 0
+            newimg = bool(src and "data:image" not in src and src != baseline)
+            if newimg:
+                stable = stable + 1 if src == last_src else 0
                 last_src = src
                 if stable >= 1:  # 连续两次同一 src 视为生成完成
                     result_src = src
                     break
-            print(f"  …等待中 newimg={'Y' if (src and src != baseline) else 'N'} stable={stable}")
+            # 降噪（治"上下文爆炸"）：仅状态变化或每 ~60s 一次心跳才打，不再每 6s 刷一行等待噪声。
+            state = (newimg, stable)
+            if state != last_state or time.time() - last_beat >= 60:
+                print(f"  …生成中 {elapsed}s newimg={'Y' if newimg else 'N'} stable={stable}")
+                last_beat = time.time()
+                last_state = state
 
         safe_shot(page, "after_send.png")
         if not result_src:
@@ -255,11 +375,24 @@ def main() -> int:
             }""",
             result_src,
         )
-        out_path = GEN_DIR / out_name
+        op = Path(out_name)
+        out_path = op if op.is_absolute() else (GEN_DIR / out_name)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_bytes(base64.b64decode(b64))
         print("✅ 已保存：", out_path)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # 退出码契约：0=成功 1=轮询超时(图可能已在页面,可 grab_last 补抓) 2=发送未确认(未耗额度,可重试)
+    # 3=硬错误(通道断/文件缺/页面结构变)——绝不能当超时去补抓，否则会把旧图当新结果。
+    try:
+        rc = main()
+    except SystemExit:
+        raise
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        print("❌ run_one 硬错误（通道断开/页面结构变化/文件问题），exit 3")
+        rc = 3
+    raise SystemExit(rc)

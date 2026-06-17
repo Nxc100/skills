@@ -17,7 +17,7 @@ r"""Workflow C·人物入景：按景别从场景目录选图 + 装配好提示�
 from __future__ import annotations
 import argparse, json, re, sys
 from pathlib import Path
-import scene_lib  # 场景 plate 统一从共享素材库解析（外置，不随 skill 走）
+import scene_lib  # 场景 plate 统一从共享素材库解析（外置·UNC 优先，回退本地 scenes/）
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -29,6 +29,15 @@ TEMPLATE = ROOT / "templates" / "人物入景_通用块与模板.md"
 TEMPLATE_REF = ROOT / "templates" / "人物入景_双图暖金版.md"
 CATALOG = ROOT / "scenes" / "catalog.json"
 SCENES_DIR = ROOT / "scenes"
+PROFILES = ROOT / "scenes" / "series_profiles.json"
+
+
+def load_profiles(path=PROFILES) -> dict:
+    """读 series_profiles.json（场景配置卡）。缺文件则返回空 dict。"""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
 
 
 def _section(text: str, tag: str, src: str = "模板") -> str:
@@ -59,8 +68,23 @@ RANK = {
     "closeup": lambda s: (0, 0),
 }
 
+# 景别有方向：全身>中景>近景>特写（看到的场景由多到少）。宽景别的图能裁进窄景别用，
+# 窄景别的图（花毯特写没纵深）不能撑起宽景别。一张图能服务某景别 ⇔ 它支持的最宽景别 ≤ 该景别。
+# 这样同一片好场景能被远近多种景别复用 → 像同一次拍摄的系列；近景/特写池也不再被几张图卡死。
+SHOT_ORDER = {"full": 0, "medium": 1, "close": 2, "closeup": 3}
 
-def proportion_clauses(chosen: dict, shot_key: str) -> dict:
+
+def widest_shot_idx(entry) -> int:
+    idxs = [SHOT_ORDER[f] for f in entry.get("fits_shot", []) if f in SHOT_ORDER]
+    return min(idxs) if idxs else 99
+
+
+def can_serve(entry, shot) -> bool:
+    """plate 能否服务 shot：支持的最宽景别 ≤ 请求景别（宽→窄可借，窄→宽不行）。"""
+    return widest_shot_idx(entry) <= SHOT_ORDER.get(shot, 99)
+
+
+def proportion_clauses(chosen: dict, shot_key: str, occlusion_fg: str = "花瓣／草叶") -> dict:
     """把场景侧 figure_anchor/view_angle/has_fg_elements + 景别 → 【人景比例·透视】块的具体子句。
     这是 v2.1 的"标签→提示词映射"在装配层的落地（仅描述人物站位/占比/接地/机位，场景长相交给图B）。"""
     fa = chosen.get("figure_anchor") or {}
@@ -83,9 +107,12 @@ def proportion_clauses(chosen: dict, shot_key: str) -> dict:
         "close": "胸部以上、头肩胸占画面主体",
         "closeup": "脸部与肩颈紧凑特写",
     }.get(shot_key, "按景别合理占比")
-    occ = (chosen.get("has_fg_elements") is True)
-    occlusion = ("让前景的花瓣／草叶自然遮挡裙摆最下缘，增强真实前后层次与“踩进场景”的实拍感"
-                 if occ else "前景无需额外遮挡物，保持人物脚下干净自然")
+    # 遮挡句默认"裙摆下缘可见"，只在 full/medium 成立；close/closeup 是脸肩特写、画面无裙摆，
+    # 强加"遮挡裙摆最下缘"会自相矛盾——按景别 gate，窄景别改输出"脚下/身前干净"。
+    occ = ((chosen.get("has_fg_elements") is True) and bool((occlusion_fg or "").strip())
+           and shot_key in ("full", "medium"))
+    occlusion = (f"让前景的{occlusion_fg}自然遮挡裙摆最下缘，增强真实前后层次与“踩进场景”的实拍感"
+                 if occ else "前景无需额外遮挡物，保持人物脚下／身前干净自然")
     return {"ANCHOR_CLAUSE": anchor, "HORIZON_CLAUSE": horizon,
             "SCALE_CLAUSE": scale, "OCCLUSION_CLAUSE": occlusion}
 
@@ -98,6 +125,8 @@ def main() -> int:
                              "golden", "cool", "暖", "冷", "自然", "写实", "原色", "real"],
                     help="光线基调（默认 natural 自然写实/SHENBAI 调）：natural/自然/写实/原色=自然写实·贴合素材真实色调（默认）；warm/golden/暖=暖金黄昏侧逆光；overcast/cool/冷=清新微冷")
     ap.add_argument("--catalog", default=str(CATALOG))
+    ap.add_argument("--profiles", default=str(PROFILES),
+                    help="场景配置卡 json（默认 scenes\\series_profiles.json；测试可指向临时文件）")
     ap.add_argument("--series", default=None, help="只用该 series 的场景（一本相册一个概念池，如 bbsh）")
     ap.add_argument("--scene", default=None, help="强制指定场景 id（不想用自动选图时）")
     ap.add_argument("--n", type=int, default=3, help="打印候选数")
@@ -117,7 +146,10 @@ def main() -> int:
     scenes = data.get("scenes", data if isinstance(data, list) else [])
     if a.series:
         scenes = [s for s in scenes if s.get("series") == a.series]
-    cands = sorted([s for s in scenes if a.shot in s.get("fits_shot", [])], key=RANK[a.shot])
+    # 层级选格：能服务该景别的都进池（宽图可借给窄景别）；
+    # 排序＝原生景别(fits_shot 含该景别)优先、借来的宽图排后，组内再按 RANK 细排。
+    cands = sorted([s for s in scenes if can_serve(s, a.shot)],
+                   key=lambda s: (0 if a.shot in s.get("fits_shot", []) else 1, RANK[a.shot](s)))
 
     # 只列排序候选 id（给 c_batch 排重选景用，不需模板/基调）
     if a.rank_only:
@@ -125,8 +157,9 @@ def main() -> int:
             print(s.get("id"))
         return 0
 
-    if not a.key:
-        raise SystemExit("需要 --key warm|overcast（除非用 --rank-only）")
+    if not a.ref and a.key == "natural":
+        raise SystemExit("natural（默认基调）只有双图版模板支持：请加 --ref；"
+                         "或文字版改用 --key warm|overcast（文字版模板只有这两个基调块）")
 
     tpl_path = TEMPLATE_REF if a.ref else TEMPLATE
     src = tpl_path.name
@@ -142,6 +175,9 @@ def main() -> int:
         chosen = next((s for s in scenes if s.get("id") == a.scene), None)
         if not chosen:
             raise SystemExit(f"目录里找不到场景 id={a.scene}")
+        if not can_serve(chosen, a.shot):
+            print(f"⚠️ 场景 {a.scene} 偏窄（fits_shot={chosen.get('fits_shot')}），可能撑不起更宽的 {a.shot}"
+                  "（景深易塌/穿帮，自检留意）")
     elif cands:
         chosen = cands[0]
     else:
@@ -166,16 +202,36 @@ def main() -> int:
               .replace("{KEY_BLOCK}", key_block))
 
     if a.ref:
-        # 双图版：填人数相关占位
+        # 双图版·场景配置卡（series→profile；缺配置卡则报错引导，模板/脚本不用改、只补一条卡）
+        profiles = load_profiles(a.profiles)
+        series_id = a.series or chosen.get("series")
+        profile = profiles.get(series_id) if isinstance(profiles.get(series_id), dict) else None
+        if not profile:
+            raise SystemExit(f"找不到 series「{series_id}」的场景配置卡（scenes\\series_profiles.json）。"
+                             "新概念需先在该文件加一条配置卡（场景专属话）。")
+        # 填人数相关占位
         prompt = (prompt
                   .replace("{SUBJECTS_DESC}", _section(tpl, f"SUBJDESC:{a.subjects}", src))
                   .replace("{SUBJECTS_NOUN}", _section(tpl, f"SUBJNOUN:{a.subjects}", src))
                   .replace("{SUBJECTS_BLOCK}", _section(tpl, f"SUBJBLOCK:{a.subjects}", src)))
-        # 【人景比例·透视】块：由 chosen 的 figure_anchor/view_angle/has_fg_elements + 景别 注入
-        for k, v in proportion_clauses(chosen, a.shot).items():
+        # 【人景比例·透视】块：occlusion 名词由配置卡注入（空→省略遮挡句）
+        for k, v in proportion_clauses(chosen, a.shot, profile.get("occlusion_fg", "")).items():
             prompt = prompt.replace("{" + k + "}", v)
+        # 场景配置卡·四轴拆开落地：把模板 13 个场景占位符用该 series 的说法填上
+        SCENE_FILL = [
+            ("{SCENE_LABEL}", "scene_label"), ("{SCENE_STRUCTURE}", "scene_structure"),
+            ("{GROUND_FEAT}", "ground_feat"), ("{GROUND_FEAT2}", "ground_feat2"),
+            ("{COLOR_ANCHOR}", "color_anchor"), ("{SCENE_AREA}", "scene_area"),
+            ("{SCENE_ELEMENTS}", "scene_elements"), ("{OVERCAST_COLOR}", "overcast_color"),
+            ("{OVERCAST_COLOR2}", "overcast_color2"), ("{DOF_SCENE_FULL}", "dof_scene_full"),
+            ("{DOF_SCENE_MEDIUM}", "dof_scene_medium"), ("{PLACEMENT_FULL}", "placement_full"),
+            ("{PLACEMENT_MEDIUM}", "placement_medium"),
+        ]
+        for ph, field in SCENE_FILL:
+            if field in profile:
+                prompt = prompt.replace(ph, profile[field])
 
-    plate = scene_lib.resolve_plate(chosen)  # 共享库优先：<库根>/<theme>/<source>
+    plate = scene_lib.resolve_plate(chosen)  # 共享库优先：<库根>/<theme>/<source>，回退本地 scenes/<file>
 
     if a.out:
         outp = Path(a.out)

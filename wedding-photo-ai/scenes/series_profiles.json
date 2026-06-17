@@ -1,0 +1,20 @@
+{
+  "_note": "场景配置卡(四轴拆开)：每个 series 一条，把场景专属话从模板抠出来由此注入。模板与 match_scene 一律不动；加新概念=复制一条改值。字段对应《四轴拆开_参数化改造方案》§八的 14 处。occlusion_fg 可留空字符串→不输出前景遮挡句(纯净背景概念)。",
+  "bbsh": {
+    "scene_label": "步步生花外景",
+    "scene_structure": "花径/花瓣的走向与疏密分布、草地范围",
+    "ground_feat": "花径/花丛",
+    "ground_feat2": "花径或花丛",
+    "color_anchor": "草地绿与三叶草",
+    "scene_area": "草地花径",
+    "scene_elements": "草坪与花瓣",
+    "overcast_color": "草地的清新绿意",
+    "overcast_color2": "绿意与天光",
+    "dof_scene_full": "花径与草坪纵深",
+    "dof_scene_medium": "花丛草地",
+    "placement_full": "让人物完整站在图B的花瓣花径上、（若有长拖尾）让拖尾自然铺展并压在粉白花瓣花径上、花瓣零星散落在裙摆与拖尾上、身后路径向纵深延伸",
+    "placement_medium": "让人物处在图B的花丛/花径环境中、画面下半部由草与花瓣柔和填充",
+    "occlusion_fg": "花瓣／草叶",
+    "default_key": "natural"
+  }
+}
