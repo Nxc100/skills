@@ -1,6 +1,6 @@
 c_batch.py：
 r"""Workflow C·生产化批量层（c_batch）：manifest 状态机。
-把"逐张出图 + 逐张QC"做成可记账、可断点续跑的生产流程；出图仍走现有 run_one.py / grab_last.py（同一 Edge 通道），本脚本不直接碰浏览器。
+把"逐张出图 + 逐张QC"做成可记账、命令间状态持久的生产流程（init 一律全新建账、不跨次续跑）；出图仍走现有 run_one.py / grab_last.py（同一 Edge 通道），本脚本不直接碰浏览器。
 
 ⛔ 产物落盘（优秀 skill 设计：安装目录只读，运行产物不落 skill）：
   - 只读资产随 skill：scripts / templates / scenes / config（不写）。
@@ -124,6 +124,7 @@ def _empty_manifest(client: str) -> dict:
         "key": "natural",           # 默认自然写实(忠实贴合plate)；set --key 自然|暖|冷 可改（全册统一一种）
         "series": None,             # set --series 填（全册锁一个场景概念池，如 bbsh；不填=用全部场景）
         "reuse_policy": "relaxed",  # 选景复用策略(默认 relaxed)
+        "from_dir": None,           # 本账本来源文件夹绝对路径（防不同工作目录重名串用旧状态；init 对账用）
         "jobs": [],
     }
 
@@ -131,12 +132,41 @@ def _empty_manifest(client: str) -> dict:
 def _job_skeleton(no: str, fname: str, stem: str) -> dict:
     """单子骨架（init/add 共用，字段一致）。"""
     return {
-        "no": no, "input": f"input/{fname}", "orig_name": stem,
+        "no": no, "input": f"input/{fname}", "orig_name": stem, "src_size": None,
         "subjects": None, "shot": None, "scene": None, "scene_file": None,
         "candidates": None, "prompt": None, "tpl_md5": None, "status": "pending",
         "outputs": [], "selected": None, "needs_upscale": None, "qc_notes": "",
         "attrs": None, "plan": None, "conversation_url": None, "final": None,
     }
+
+
+# 收图即缩：超大原片(数十MB/数千万像素)会撑爆 set_input_files 的本地读取/上传，且 ChatGPT 反正内部缩图。
+# 入库即缩到长边≤MAX_INGEST_EDGE(JPEG q90)——副本可丢、原图不动、景别/取景不变(只改像素体积)，根除整类上传超时。
+MAX_INGEST_EDGE = 3072
+INGEST_JPEG_Q = 90
+
+
+def _ingest_image(src: Path, dst_dir: Path) -> tuple[Path, list[int], list[int]]:
+    """收图进 dst_dir：长边超 MAX_INGEST_EDGE 就缩(JPEG q90)，否则原样拷。
+    返回 (落盘路径, 原始[w,h], 落盘[w,h])。打不开则原样拷贝兜底（让后续流程自然报错）。"""
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(src) as im:
+            im = ImageOps.exif_transpose(im)   # 摆正 EXIF 朝向，避免缩后转向
+            ow, oh = im.size
+            if max(ow, oh) <= MAX_INGEST_EDGE:
+                dst = dst_dir / src.name
+                shutil.copy2(src, dst)
+                return dst, [ow, oh], [ow, oh]
+            scale = MAX_INGEST_EDGE / max(ow, oh)
+            nw, nh = max(1, round(ow * scale)), max(1, round(oh * scale))
+            dst = dst_dir / (src.stem + ".jpg")
+            im.convert("RGB").resize((nw, nh), Image.LANCZOS).save(dst, "JPEG", quality=INGEST_JPEG_Q)
+            return dst, [ow, oh], [nw, nh]
+    except Exception:
+        dst = dst_dir / src.name
+        shutil.copy2(src, dst)
+        return dst, [], []
 
 
 def _load_attrs(a):
@@ -342,9 +372,25 @@ def plate_ok(j: dict) -> tuple[bool, str]:
 # ---------- 子命令 ----------
 
 def cmd_init(a):
-    src = input_dir(a.client)  # 临时工作区 input/（不落 skill）
+    # ⛔ 无续跑机制（用户决策 2026-06-17）：init 一律**全新建账**——先清空该客户残留工作区，
+    # 杜绝上次运行(含跑飞/已 done)的状态串入造成干扰。每次 /wedding-photo-ai 都是干净一本。
+    wd = work_dir(a.client)
+    prev = None
+    mp = mpath(a.client)
+    if mp.exists():
+        try:
+            prev = len(json.loads(mp.read_text(encoding="utf-8")).get("jobs", []))
+        except Exception:
+            prev = "?"
+    if wd.exists():
+        shutil.rmtree(wd, ignore_errors=True)   # 清空旧账本 + 中间产物（不续跑、不对账、不复用）
+        if prev is not None:
+            print(f"🧹 已清空「{a.client}」上次残留（旧账本 {prev} 单 + 中间产物）——init 一律全新建账、不续跑。")
+    src = input_dir(a.client)  # 临时工作区 input/（已清空，全部新收入）
     frm = getattr(a, "from_dir", None)
-    if frm:  # 收入图源：可为**单张图**(单图入口)或整文件夹(批量)，保留原文件名=身份，再逐图建单
+    abs_from = str(Path(frm).resolve()) if frm else None
+    by_stem: dict[str, tuple[str, list[int] | None]] = {}  # 原图 stem(身份) → (落盘名, 原始[w,h])
+    if frm:  # 收入图源：单张图(单图入口) 或 整文件夹(批量·只认顶层、不递归)；原文件名 stem=身份
         fsrc = Path(frm)
         if fsrc.is_file():
             if fsrc.suffix.lower() not in EXTS:
@@ -354,33 +400,43 @@ def cmd_init(a):
             picks = [f for f in sorted(fsrc.iterdir()) if f.is_file() and f.suffix.lower() in EXTS]
         else:
             raise SystemExit(f"--from 路径不存在：{fsrc}")
-        n = 0
+        if not picks:
+            raise SystemExit(f"{fsrc} 里没有支持的顶层图片（{'/'.join(sorted(EXTS))}）。"
+                             "注意：只认顶层文件、不递归子目录；手机 .heic 等需先转 .jpg。")
+        scaled = 0
         for f in picks:
-            dst = src / f.name
-            if not dst.exists():
-                shutil.copy2(f, dst)
-                n += 1
-        print(f"📥 从 {fsrc} 收入 {n} 张 → {src}")
-    files = sorted([f for f in src.iterdir() if f.suffix.lower() in EXTS])
-    if not files:
-        raise SystemExit(f"没有可建单的原片。用 init {a.client} --from <文件夹> 批量收入，或建单后 add {a.client} --image <图>。")
-    bad = [f.name for f in files if "," in f.name]
-    if bad:
-        raise SystemExit("以下文件名含逗号，会破坏双图上传参数（run_one 用逗号分隔多图），请改名后重新 init：\n  "
-                         + "\n  ".join(bad))
-    if mpath(a.client).exists():
-        raise SystemExit(f"{mpath(a.client)} 已存在，不覆盖。要重建请先手动删除该文件（或整个临时工作区 {work_dir(a.client)}）。")
-    d = _empty_manifest(a.client)
-    for i, f in enumerate(files, 1):
-        d["jobs"].append(_job_skeleton(f"{i:02d}", f.name, f.stem))
+            if "," in f.name:
+                raise SystemExit(f"文件名含逗号会破坏双图上传参数（run_one 用逗号分隔多图），请改名后重试：{f.name}")
+            dpath, owh, dwh = _ingest_image(f, src)   # 工作区已清空 → 全部新收入（超大原片收图即缩）
+            by_stem[f.stem] = (dpath.name, owh)
+            if owh and dwh and owh != dwh:
+                scaled += 1
+        print(f"📥 从 {fsrc} 收入 {len(picks)} 张照片"
+              + (f"（{scaled} 张超大已缩到长边≤{MAX_INGEST_EDGE}px，防上传超时）" if scaled else ""))
+
+    # ===== 全新建账（无对账、无复用） =====
+    if frm:
+        items = sorted(by_stem.items())               # 从文件夹建单（身份=原 stem，顺序稳定）
+        d = _empty_manifest(a.client); d["from_dir"] = abs_from
+        for i, (stem, (nm, owh)) in enumerate(items, 1):
+            job = _job_skeleton(f"{i:02d}", nm, stem); job["src_size"] = owh
+            d["jobs"].append(job)
+        njobs = len(items)
+    else:
+        files = sorted([f for f in src.iterdir() if f.suffix.lower() in EXTS])
+        if not files:
+            raise SystemExit(f"没有可建单的原片。用 init {a.client} --from <文件夹或图> 收入，或 add {a.client} --image <图>。")
+        bad = [f.name for f in files if "," in f.name]
+        if bad:
+            raise SystemExit("以下文件名含逗号，会破坏双图上传参数，请改名后重 init：\n  " + "\n  ".join(bad))
+        d = _empty_manifest(a.client)
+        for i, f in enumerate(files, 1):
+            d["jobs"].append(_job_skeleton(f"{i:02d}", f.name, f.stem))
+        njobs = len(files)
     save(a.client, d)
-    print(f"✅ 已建 manifest：{mpath(a.client)}（{len(files)} 单）")
-    print(f"   中间产物落临时工作区：{work_dir(a.client)}（用完即弃）；成片将落 <工作目录>/output/{a.client}/")
-    print("下一步（按顺序）：")
-    print(f"  1) python c_batch.py set {a.client} --series bbsh   （色调默认 natural；要暖/冷加 --key 暖|冷）")
-    print(f"     python c_batch.py set {a.client} --no 01 --shot full --subjects 2   （--scene 可选，不填=自动选景）")
-    print(f"  2) python c_batch.py prompt {a.client}   （自动选景+双图装配）")
-    print(f"  3) python c_batch.py run {a.client} --send   （默认一次 1 单，出完立即 qc）")
+    print(f"✅ 已建 manifest：{mpath(a.client)}（{njobs} 单·全新）来源 {abs_from or src}")
+    print(f"   中间产物落临时工作区：{work_dir(a.client)}（用完即弃）；成片落 <工作目录>/output/{a.client}/")
+    print("下一步：set --series bbsh [--key 暖|冷] → 逐张 set --no NN --shot.. --subjects.. → plan → prompt → run --send")
 
 
 def cmd_add(a):
@@ -396,14 +452,17 @@ def cmd_add(a):
         raise SystemExit(f"找不到图片：{src}")
     if "," in src.name:
         raise SystemExit(f"文件名含逗号会破坏双图上传参数，请改名后再 add：{src.name}")
+    in_dir = input_dir(a.client)
+    if (in_dir / src.name).exists() or (in_dir / (src.stem + ".jpg")).exists():
+        raise SystemExit(f"工作区 input 里已有同名文件（{src.stem}），换名或先处理旧单。")
     nos = [int(j["no"]) for j in d["jobs"] if str(j["no"]).isdigit()]
     no = f"{(max(nos) + 1) if nos else 1:02d}"
-    dst = input_dir(a.client) / src.name
-    if dst.exists():
-        raise SystemExit(f"工作区 input 里已有同名文件：{dst}（换名或先处理旧单）")
-    shutil.copy2(src, dst)
+    dpath, owh, dwh = _ingest_image(src, in_dir)   # 超大原片收图即缩，防上传超时
+    if owh and dwh and owh != dwh:
+        print(f"  超大原片已缩到长边≤{MAX_INGEST_EDGE}px（{owh}→{dwh}）")
     attrs = _load_attrs(a)
-    job = _job_skeleton(no, dst.name, src.stem)
+    job = _job_skeleton(no, dpath.name, src.stem)
+    job["src_size"] = owh
     job.update({"subjects": a.subjects, "shot": a.shot, "scene": a.scene, "attrs": attrs})
     if a.scene:
         cat = load_catalog()
@@ -640,6 +699,11 @@ def cmd_run(a):
     if not todo:
         print("没有可跑的单子（prompted/qc_fail）。先 prompt，或确认 --no。")
         return
+    if getattr(a, "fresh_convo", False):  # 串味自愈：清掉旧专属对话，在全新干净对话里重出
+        for j in todo:
+            j["conversation_url"] = None
+        save(a.client, d)
+        print("🧹 --fresh-convo：已清掉选中单的旧专属对话，本轮在全新对话出图（串味/跑飞自愈）。")
     os.environ["WBG_DEBUG_DIR"] = str(debug_dir(a.client))  # run_one 截图落临时工作区，不污染 skill
     gen = gen_dir(a.client)
     wd = work_dir(a.client)
@@ -741,7 +805,7 @@ def cmd_qc(a):
         raise SystemExit(f"没有单子 no={a.no}")
     if not j["outputs"]:
         raise SystemExit("该单还没有候选（先 run）")
-    out = qc_dir(a.client) / f"{a.client}_{a.no}_qc.png"
+    out = qc_dir(a.client) / f"{a.client}_{a.no}_qc.jpg"
     gen = gen_dir(a.client)
     imgs = [str((work_dir(a.client) / j["input"]).resolve())] + [str(gen / o) for o in j["outputs"]]
     # 传 shot+subjects：qc_sheet 据此加一排"脸部放大"对比（脸漂是最高频判项，一张图看全身+脸、agent 不必再现写裁图脚本）
@@ -864,6 +928,7 @@ def main() -> int:
 
     p = sub.add_parser("init"); p.add_argument("client")
     p.add_argument("--from", dest="from_dir", help="把该路径下图片收进临时工作区 input/ 再逐图建单；可为单张图(单图入口)或整文件夹(批量)")
+    p.add_argument("--fresh", action="store_true", help="（保留兼容·已无额外作用：init 现一律全新建账、每次都自动清空重来）")
     p = sub.add_parser("add"); p.add_argument("client"); p.add_argument("--image", required=True, help="单张新原片路径（无 manifest 时自动建账）")
     p.add_argument("--shot"); p.add_argument("--subjects", type=int, choices=[1, 2])
     p.add_argument("--scene"); p.add_argument("--attrs", help="person_attrs JSON 内联（PS5.1 会吞引号→改用 --attrs-file）")
@@ -883,6 +948,8 @@ def main() -> int:
     p.add_argument("--max", type=int, default=1); p.add_argument("--send", action="store_true",
                    help="真出图（不带=干跑：只填词截图不发送）")
     p.add_argument("--dry", action="store_true", help="强制干跑（即使误带了 --send 也不发送）")
+    p.add_argument("--fresh-convo", dest="fresh_convo", action="store_true",
+                   help="重出前清掉该图旧专属对话→在全新干净对话出图（串味/跑飞自愈用）")
     p = sub.add_parser("qc"); p.add_argument("client"); p.add_argument("--no", required=True)
     p = sub.add_parser("select"); p.add_argument("client"); p.add_argument("--no", required=True)
     p.add_argument("--pick", type=int); p.add_argument("--fail", action="store_true"); p.add_argument("--notes")
@@ -1682,7 +1749,13 @@ def main() -> int:
         canvas.paste(fim, (x, face_y))
         x += fim.width + GAP
     out.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(out)
+    MAX_W = 2400  # 限长边：QC 图只供肉眼瞄脸/构图，不必巨幅；超宽整体缩，省读图 token
+    if canvas.width > MAX_W:
+        canvas = canvas.resize((MAX_W, max(1, round(canvas.height * MAX_W / canvas.width))), Image.LANCZOS)
+    if out.suffix.lower() in (".jpg", ".jpeg"):
+        canvas.save(out, "JPEG", quality=82, optimize=True)  # JPEG 比 PNG 体积小一个量级，QC 清晰度足够
+    else:
+        canvas.save(out)
     print("saved", out, canvas.size)
     return 0
 
@@ -2030,22 +2103,27 @@ def main() -> int:
         stable = 0
         deadline = time.time() + POLL_DEADLINE
         result_src = None
+        last_beat = 0.0
+        last_state = None
         while time.time() < deadline:
             page.wait_for_timeout(6000)
-            if time.time() - send_time < MIN_WAIT:
-                print(f"  …生成中（前 {MIN_WAIT}s 不取图）")
-                continue
+            elapsed = int(time.time() - send_time)
+            if elapsed < MIN_WAIT:
+                continue  # 前 MIN_WAIT 秒不取图、也不刷屏
             src = latest_result_src(page)
-            if src and "data:image" not in src and src != baseline:
-                if src == last_src:
-                    stable += 1
-                else:
-                    stable = 0
+            newimg = bool(src and "data:image" not in src and src != baseline)
+            if newimg:
+                stable = stable + 1 if src == last_src else 0
                 last_src = src
                 if stable >= 1:  # 连续两次同一 src 视为生成完成
                     result_src = src
                     break
-            print(f"  …等待中 newimg={'Y' if (src and src != baseline) else 'N'} stable={stable}")
+            # 降噪（治"上下文爆炸"）：仅状态变化或每 ~60s 一次心跳才打，不再每 6s 刷一行等待噪声。
+            state = (newimg, stable)
+            if state != last_state or time.time() - last_beat >= 60:
+                print(f"  …生成中 {elapsed}s newimg={'Y' if newimg else 'N'} stable={stable}")
+                last_beat = time.time()
+                last_state = state
 
         safe_shot(page, "after_send.png")
         if not result_src:
@@ -2517,7 +2595,7 @@ def check_cbatch():
             ok("改 shot 宽→窄：作废提示词回 pending、宽场景保留可服务窄景别（系列感）")
         else:
             fail(f"宽→窄应保留场景却异常（status={j1['status']} prompt={j1['prompt']} scene={j1['scene']} 期望={before}）")
-        run([sys.executable, cb, "set", client, "--no", "03", "--scene", "bbsh_field04"])
+        run([sys.executable, cb, "set", client, "--no", "03", "--scene", "bbsh_field01"])
         run([sys.executable, cb, "set", client, "--no", "03", "--shot", "full"])
         j3 = json.loads(man.read_text(encoding="utf-8"))["jobs"][2]
         if j3["status"] == "pending" and not j3["scene"]:
@@ -2530,8 +2608,8 @@ def check_cbatch():
 
         # #1+#2：relaxed + 两单同场景 → 第2单提示词追加'换构图'句、第1单不加
         run([sys.executable, cb, "set", client, "--reuse", "relaxed"])
-        run([sys.executable, cb, "set", client, "--no", "01", "--shot", "closeup", "--scene", "bbsh_field04"])
-        run([sys.executable, cb, "set", client, "--no", "02", "--shot", "closeup", "--scene", "bbsh_field04"])
+        run([sys.executable, cb, "set", client, "--no", "01", "--shot", "closeup", "--scene", "bbsh_field01"])
+        run([sys.executable, cb, "set", client, "--no", "02", "--shot", "closeup", "--scene", "bbsh_field01"])
         run([sys.executable, cb, "prompt", client])
         dd = json.loads(man.read_text(encoding="utf-8"))
         jp = {j["no"]: j for j in dd["jobs"]}
@@ -2621,6 +2699,43 @@ def check_shot_blind():
         fail(f"medium+has_train 选中了 path 图 {pick}（has_foreground_path=True）——景别盲未修好")
 
 
+def check_init_fresh():
+    print("⑦ init 一律全新建账（无续跑：重跑清空上次 done/跑飞状态、不串入）")
+    from PIL import Image
+    cb = str(SCRIPTS / "c_batch.py")
+    base = Path(tempfile.mkdtemp(prefix="ws_fresh_"))
+    s1 = Path(tempfile.mkdtemp(prefix="ws_fs1_"))
+    old = os.environ.get("WBG_WORK_DIR"); os.environ["WBG_WORK_DIR"] = str(base)
+    client = "_fresh"; man = base / client / "manifest.json"
+
+    def cleanup():
+        os.environ.pop("WBG_WORK_DIR", None)
+        if old is not None:
+            os.environ["WBG_WORK_DIR"] = old
+        for p in (base, s1):
+            shutil.rmtree(p, ignore_errors=True)
+
+    try:
+        for n in ("aaa", "bbb"):
+            Image.new("RGB", (40, 60), (80, 90, 100)).save(s1 / f"{n}.jpg")
+        run([sys.executable, cb, "init", client, "--from", str(s1)])
+        # 注入"上次跑过"的旧状态：把 job01 标 done（模拟上次跑飞/已完成）
+        d = json.loads(man.read_text(encoding="utf-8"))
+        d["jobs"][0]["status"] = "done"; d["jobs"][0]["selected"] = "x.png"
+        man.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+        Image.new("RGB", (40, 60), (200, 50, 50)).save(s1 / "ccc.jpg")   # 文件夹加第 3 张
+        r = run([sys.executable, cb, "init", client, "--from", str(s1)])  # 重跑 → 应全新建账
+        d2 = json.loads(man.read_text(encoding="utf-8"))
+        sts = {j["status"] for j in d2["jobs"]}
+        out = r.stdout + r.stderr
+        if r.returncode == 0 and len(d2["jobs"]) == 3 and sts == {"pending"} and "已清空" in out:
+            ok("重跑=全新建账（3 单全 pending，上次注入的 done 被清、不串入）")
+        else:
+            fail(f"init 未全新建账：jobs={len(d2['jobs'])} statuses={sts} 清空提示={'已清空' in out}")
+    finally:
+        cleanup()
+
+
 def main() -> int:
     # --if-stale：skill 文件自上次通过未变 → 秒过（每次 /wedding-photo-ai 启动用它，改了 skill 才全量跑）
     if "--if-stale" in sys.argv and _stamp_fresh():
@@ -2634,6 +2749,7 @@ def main() -> int:
     check_decouple()
     check_cbatch()
     check_shot_blind()
+    check_init_fresh()
     print("=" * 46)
     if FAILS:
         print(f"❌ {len(FAILS)} 项 FAIL：")
